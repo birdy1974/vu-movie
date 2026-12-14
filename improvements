@@ -1,0 +1,3 @@
+2026-12-14:
+- keep history of movies that are deleted from the playlist 
+- remove movie that are already in the playlist (or where deleted from the playlist) from search results and Discover titles (Trending now, Top 10, For you)
