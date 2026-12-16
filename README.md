@@ -168,6 +168,35 @@ permissions, Container Manager project import, firewall, where the data lives).
   use TMDB; For you uses every playlist-add event as its recommendation signal,
   retaining removed/deleted titles and never consulting playback history. Add a
   free TMDB API key in **Settings → Metadata** to enable the lists.
+* **Nothing twice.** Movies that are already in the playlist, or that were
+  removed from it earlier, are left out of the search results and of the
+  Trending / Top 10 / For you lists; the panel says how many were hidden
+  (“3 hidden — 1 in the playlist, 2 removed earlier”) and a switch shows them
+  again, tagged *in playlist* / *removed 2026-10-12*. A series in the playlist
+  is usually one episode of it, so series are tagged but never hidden. The
+  match is by TMDB/IMDb id when the result has one, otherwise by title (accents
+  and punctuation ignored) and year (±1).
+* **Removal history.** Every title that leaves the playlist — removed by you,
+  or dropped because the stream was deleted or expired — is kept with a title
+  snapshot (`playlist.removalHistory` in the config, `GET
+  /api/playlist/removals`). Playlist → **🗂 removed titles** lists them with
+  when, why and whether they were seen; **show again** lifts the search hiding
+  for one title, the record stays. Adding the title back to the playlist
+  takes precedence over its earlier removal.
+* **Seen or not.** The relay measures every play: when a session ends it
+  records how far the play head got (ffmpeg's `out_time` plus the resume
+  offset) against the movie's length (`playlist.playHistory`, `GET
+  /api/playlist/plays`). A title is **seen** once its furthest play head
+  reached `playlist.watchedPercent` (75 %) of the length — across evenings and
+  across re-resolved streams of the same title; the Playlist row shows *✓ seen
+  82 %* or *played 41 %* (tooltip: minutes, sessions, last play). Plays shorter
+  than 30 s (a zap-through) are not counted; `DELETE
+  /api/playlist/plays/<streamId>` forgets a title's plays. Measured is what
+  flows through vu-movie: the box, VLC on the `.ts`/`.mkv` URL, the browser
+  preview and HLS. A paused player stops reading and ffmpeg is held while
+  nobody reads, so a pause does not advance the play head. Not measured: the *direct upstream link* (it never
+  touches the app) and the length of a movie ffprobe could not read (the row
+  then says *played 93 min*, never *seen*).
 
 ### One stream for VLC
 * `http://<nas>:8080/s/<token>/<title>.ts` — a single continuous MPEG-TS.

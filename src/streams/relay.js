@@ -52,6 +52,7 @@ import {
   maybeCreateUpstreamProxy, closeUpstreamProxy, proxyStats, pinUpstreamProxy,
 } from './upstream.js';
 import { decideWebProfile, describeWebDecisions } from './web-preview.js';
+import { recordPlay } from '../playlist/history.js';
 
 /**
  * Run an FFmpeg template (or built profile) for a short window against the
@@ -449,10 +450,42 @@ export function releaseUpstreamProxy(session, reason = 'stopped', { graceMs = 30
  * Stop a session. `remember` is set only by the idle stop: nobody chose it, so
  * the play head is kept for the next play (see rememberResumePoint).
  */
+/**
+ * Write the play record of a session that is ending: how far the play head
+ * got against the movie's length. The record is what "seen" is computed from
+ * (playlist/history.js). Once per session — a restart within the session is
+ * the same viewing.
+ */
+export function recordPlayEnd(session, reason) {
+  if (!session || session.playRecorded) return;
+  session.playRecorded = true;
+  try {
+    recordPlay({
+      streamId: session.streamId,
+      title: session.stream?.title || session.stream?.name,
+      year: session.stream?.year,
+      kind: session.stream?.kind,
+      tmdbId: session.stream?.tmdbId || session.stream?.payload?.meta?.tmdbId,
+      imdbId: session.stream?.imdbId || session.stream?.payload?.meta?.imdbId,
+      startedAt: new Date(session.startedAt).toISOString(),
+      endedAt: new Date().toISOString(),
+      playheadSec: playheadSeconds(session),
+      durationSec: knownDurationSec(session.stream),
+      bytesOut: session.bytesOut,
+      output: session.web ? 'web' : session.kind === 'hls' ? 'hls' : (session.outputType || session.container || 'pipe'),
+      receiver: Boolean(session.hadReceiver),
+      reason,
+    });
+  } catch (err) {
+    logError('relay', 'could not record the play', err);
+  }
+}
+
 export function stopSession(streamId, reason = 'requested', { remember = false } = {}) {
   const session = sessions.get(streamId);
   if (!session) return false;
   const keptAt = remember ? rememberResumePoint(session) : 0;
+  recordPlayEnd(session, reason);
   log.info('relay', `stopping session ${session.id} (${reason})`, {
     clients: session.clients.size, uptimeSec: Math.round((Date.now() - session.startedAt) / 1000),
     bytesOut: session.bytesOut, ...(keptAt ? { keptAtSec: keptAt } : {}),
@@ -1110,6 +1143,10 @@ export async function ensureSession(stream, opts = {}) {
     // Set when a receiver (the Enigma2 box, playlist, Xtream) has left: this
     // movie is not kept. A pause does not set it — the connection stays open.
     receiverLeft: false,
+    // A receiver (the box, a playlist/Xtream client) watched at some point:
+    // the play record says so, as the box is the viewing that counts.
+    hadReceiver: false,
+    playRecorded: false,
     child: null,
     hw,
     upProxy,
@@ -1266,6 +1303,7 @@ function spawnFfmpeg(session) {
     // still arrive, its `sessions.get() !== session` guard makes it a no-op.
     if (sessions.get(session.streamId) === session) {
       clearIdleTimer(session);
+      recordPlayEnd(session, 'ffmpeg could not be started');
       sessions.delete(session.streamId);
       releaseUpstreamProxy(session, 'ffmpeg could not be started', { graceMs: 0 });
       cleanupHlsDir(session);
@@ -1348,6 +1386,7 @@ function spawnFfmpeg(session) {
     // ffmpeg crashed while the player was away): keep the play head so the next
     // play resumes there. A fatal startup failure would repeat, so it keeps nothing.
     if (!fatal && session.clients.size === 0) rememberResumePoint(session);
+    recordPlayEnd(session, endReason);
     endClients(session, endReason);
     sessions.delete(session.streamId);
     releaseUpstreamProxy(session, decision.reason, { graceMs: 0 });
@@ -1499,6 +1538,7 @@ export function attachClient(session, req, res, { onFinish, receiver = false } =
     receiver: isReceiver,
   };
   session.clients.add(client);
+  if (client.receiver) session.hadReceiver = true;
   session.lastActivity = Date.now();
   clearIdleTimer(session);
   applySourceFlow(session);
@@ -1620,6 +1660,10 @@ export function publicSession(session) {
     // movie is waiting, not stuck.
     held: Boolean(session.held),
     resumeSeconds: session.resumeSeconds || 0,
+    // The play head counted from the start of the movie (resume offset
+    // included) and the movie's length when known — what "seen" is built on.
+    playheadSec: Math.round(playheadSeconds(session)),
+    durationSec: knownDurationSec(session.stream),
     startedAt: new Date(session.startedAt).toISOString(),
     uptimeSec: Math.round((Date.now() - session.startedAt) / 1000),
     bytesOut: session.bytesOut,

@@ -39,6 +39,7 @@ import { storedPlot, backfillStoredPlots, providersConfigured } from '../metadat
 import { publicPosterUrl } from '../http/poster-proxy.js';
 import { OUTPUT_LABELS, OUTPUT_TYPES, requestAbortSignal } from '../http/api.js';
 import * as playlist from './index.js';
+import * as history from './history.js';
 import { checkStreams, summariseCheck, BROKEN_STATES } from './check.js';
 import { ensureStreamReady, prewarmStream, markStreamVerified } from '../streams/recovery.js';
 import { getReadiness } from '../streams/readiness.js';
@@ -140,6 +141,9 @@ function publicItem(entry, baseUrl) {
     profileTemplateName: stream.profile?.ffmpegTemplateName || '',
     hasTemplate: Boolean(stream.profile?.ffmpegTemplate),
     transcode: stream.profile?.transcode ?? null,
+    // Viewing: null until the first play; `seen` once the furthest play head
+    // reached playlist.watchedPercent of the length (see playlist/history.js).
+    watch: entry.watch || null,
     subtitlePath: stream.profile?.subtitlePath || '',
     subtitleLanguageStored: stream.profile?.subtitleLanguage || '',
     subtitleSource: stream.profile?.subtitlePath ? stream.profile?.subtitleSource || null : null,
@@ -201,6 +205,69 @@ router.get('/', wrap(async (req, res) => {
 router.get('/history', wrap(async (_req, res) => {
   const history = await playlist.additionHistory();
   res.json({ ok: true, count: history.length, history });
+}));
+
+/**
+ * Titles that left the playlist, newest first, each with its viewing state.
+ * A removal that is not `forgotten` keeps the title out of search results and
+ * the Discover rails.
+ */
+router.get('/removals', wrap(async (_req, res) => {
+  const removals = playlist.removalHistory().map((event) => ({
+    ...event,
+    watch: playlist.watchState({ streamId: event.streamId, title: event.title, year: event.year, kind: event.kind }),
+  }));
+  res.json({
+    ok: true,
+    count: removals.length,
+    hidden: removals.filter((event) => !event.forgotten).length,
+    watchedPercent: history.watchedPercent(),
+    removals,
+  });
+}));
+
+/** Show a removed title in search and Discover again; the history record stays. */
+router.post('/removals/:eventId/forget', wrap(async (req, res) => {
+  const event = history.forgetRemoval(req.params.eventId);
+  if (!event) return res.status(404).json({ ok: false, error: 'no such removal' });
+  log.info('playlist', `removed title "${event.title}" is shown in search again`);
+  res.json({ ok: true, removal: event });
+}));
+
+/**
+ * The play records the relay wrote (one per session: play head vs length),
+ * newest first, plus the per-title viewing summaries. Only what flows
+ * through the relay is measured — see playlist/history.js for the limits.
+ */
+router.get('/plays', wrap(async (_req, res) => {
+  const plays = history.listPlays().sort((a, b) => String(b.endedAt).localeCompare(String(a.endedAt)));
+  const titles = new Map();
+  for (const play of plays) {
+    const key = `${history.titleKey(play)}|${play.year || ''}`;
+    if (!titles.has(key)) {
+      titles.set(key, {
+        title: play.title, year: play.year, kind: play.kind, streamId: play.streamId,
+        watch: playlist.watchState({ streamId: play.streamId, title: play.title, year: play.year, kind: play.kind }),
+      });
+    }
+  }
+  res.json({
+    ok: true,
+    count: plays.length,
+    watchedPercent: history.watchedPercent(),
+    minPlaySeconds: history.MIN_PLAY_SECONDS,
+    titles: [...titles.values()],
+    plays,
+  });
+}));
+
+/** "Not seen after all": drop the play records of one title. */
+router.delete('/plays/:streamId', wrap(async (req, res) => {
+  const stream = await store.getStream(req.params.streamId);
+  const dropped = history.forgetPlays({
+    streamId: req.params.streamId, title: stream?.title, year: stream?.year, kind: stream?.kind,
+  });
+  res.json({ ok: true, dropped });
 }));
 
 router.get('/check/schedule', wrap(async (_req, res) => {
