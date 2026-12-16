@@ -26,6 +26,11 @@ const { checkStreams, summariseCheck, trimProbe, CHECK_STATES, BROKEN_STATES } =
 
 /* ---------------- fixtures ---------------- */
 
+// The fixtures' expiry dates are fixed (s1 expires 2026-12-01, s3 expired
+// 2026-01-01), so every check runs against this clock — not the wall clock,
+// which walked past the first date and turned three tests red.
+const now = () => new Date('2026-10-06T20:00:00.000Z').getTime();
+
 const TARGETS = [
   { streamId: 's1', title: 'Dune: Part Two', sourceId: 'cinejoy', url: 'https://cdn.example/dune/master.m3u8', headers: { Referer: 'https://cinejoy.pk/' }, kind: 'movie', expiresAt: '2026-12-01T00:00:00.000Z' },
   { streamId: 's2', title: 'Alien: Romulus', sourceId: 'cinevo', url: 'https://cdn.example/alien.mkv', kind: 'movie', enabled: false },
@@ -51,7 +56,6 @@ const fakeProber = (answers) => async (candidates, { concurrency } = {}) => {
 /* ---------------- the pure checker ---------------- */
 
 test('every state is reported per item, in playlist order', async () => {
-  const now = () => new Date('2026-10-06T20:00:00.000Z').getTime();
   const prober = fakeProber({
     'https://cdn.example/dune/master.m3u8': {
       ok: true, probe, probeMs: 820,
@@ -139,7 +143,7 @@ test('items that need no network never reach the prober', async () => {
 test('switched-off probing is “unverified”, never “dead”', async () => {
   // Registry.probeCandidates answers `unverified: true` when probing is off.
   const prober = async (candidates) => candidates.map((candidate) => ({ ...candidate, ok: true, unverified: true, probe: null }));
-  const { results, summary } = await checkStreams([TARGETS[0]], { prober });
+  const { results, summary } = await checkStreams([TARGETS[0]], { prober, now });
   assert.equal(results[0].state, 'unverified');
   assert.equal(results[0].ok, false, 'unverified is not a pass');
   assert.equal(results[0].error, null, 'and it is not a failure either');
@@ -149,7 +153,7 @@ test('switched-off probing is “unverified”, never “dead”', async () => {
 
 test('an item the prober never answers for is unverified, not missing', async () => {
   const prober = async (candidates) => candidates.slice(0, 1).map((candidate) => ({ ...candidate, ok: true, probe }));
-  const { results, summary } = await checkStreams(TARGETS.slice(0, 2), { prober });
+  const { results, summary } = await checkStreams(TARGETS.slice(0, 2), { prober, now });
   assert.equal(results.length, 2, 'every target has a result — no silent holes');
   assert.equal(results[0].state, 'working');
   assert.equal(results[1].state, 'unverified');
@@ -168,7 +172,7 @@ test('an empty playlist checks nothing and stays quiet', async () => {
 test('one probe keeps its own call; the headers travel with the candidate', async () => {
   let seen = null;
   const prober = async (candidates) => { seen = candidates; return candidates.map((candidate) => ({ ...candidate, ok: true, probe: null })); };
-  await checkStreams([TARGETS[0]], { prober, concurrency: 1 });
+  await checkStreams([TARGETS[0]], { prober, now, concurrency: 1 });
   assert.equal(seen.length, 1);
   assert.deepEqual(seen[0].headers, { Referer: 'https://cinejoy.pk/' }, 'the signed headers reach ffprobe');
   assert.equal(seen[0].kind, 'movie');

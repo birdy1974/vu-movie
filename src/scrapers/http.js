@@ -224,6 +224,9 @@ export async function request(url, opts = {}) {
     method = 'GET', headers = {}, body: inputBody = undefined, timeoutMs = DEFAULT_TIMEOUT_MS,
     retries = 2, jar = null, as: requestedAs = null, json = false, binary = false,
     allowFailure = false, signal = null, redirect = 'follow',
+    // quiet: the caller reports a transport failure itself (health probes) —
+    // log it at debug instead of the generic ERROR line.
+    quiet = false,
   } = opts;
   // The original helper API used `as`; older providers in this app use `json`
   // and `binary`. Support both so a caller asking for JSON actually receives
@@ -365,7 +368,7 @@ export async function request(url, opts = {}) {
         : err;
       const isLast = attempt >= retries;
       if (!isLast) {
-        log.warn('http', `${method} ${safeHost(url)} failed — retry ${attempt + 1}/${retries}`, { error: errorText(lastErr) });
+        log[quiet ? 'debug' : 'warn']('http', `${method} ${safeHost(url)} failed — retry ${attempt + 1}/${retries}`, { error: errorText(lastErr) });
         await sleep(500 * (attempt + 1));
         continue;
       }
@@ -374,7 +377,7 @@ export async function request(url, opts = {}) {
       if (signal) signal.removeEventListener('abort', onAbort);
     }
   }
-  log.error('http', `${method} ${safeHost(url)} failed permanently`, { error: errorText(lastErr) });
+  log[quiet ? 'debug' : 'error']('http', `${method} ${safeHost(url)} failed permanently`, { error: errorText(lastErr) });
   throw lastErr || new Error(`request failed: ${url}`);
 }
 
