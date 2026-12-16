@@ -451,6 +451,12 @@ export const DEFAULTS = {
     removedStreamIds: [],
     /** Append-only title snapshots used for recommendations (never watch history). */
     additionHistory: [],
+    /** Append-only snapshots of titles that left the playlist (removed by hand, deleted, expired). */
+    removalHistory: [],
+    /** One record per relay session: how far the play head got (see playlist/history.js). */
+    playHistory: [],
+    /** A title counts as seen once its play head reached this share of the length. */
+    watchedPercent: 75,
     /** Periodically probe every playlist item and refresh broken upstreams. */
     autoCheckEnabled: String(process.env.PLAYLIST_AUTO_CHECK || 'true').toLowerCase() !== 'false',
     autoCheckIntervalMinutes: Number(process.env.PLAYLIST_CHECK_INTERVAL_MINUTES || 360),
@@ -909,7 +915,10 @@ export function publicConfig() {
   // These playlist internals are intentionally exposed only by the dedicated
   // playlist APIs: additionHistory can grow without bound and removed ids are
   // implementation state, neither belongs in Settings responses or boot logs.
-  const { additionHistory: _additionHistory, removedStreamIds: _removedStreamIds, ...publicPlaylist } = current.playlist || {};
+  const {
+    additionHistory: _additionHistory, removedStreamIds: _removedStreamIds,
+    removalHistory: _removalHistory, playHistory: _playHistory, ...publicPlaylist
+  } = current.playlist || {};
   const clone = structuredClone({ ...current, playlist: publicPlaylist });
   // Custom commands can contain credentials or private origin details. They are
   // served only by /api/ffmpeg/templates to the template editor, never the

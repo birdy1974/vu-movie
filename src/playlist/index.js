@@ -38,6 +38,7 @@ import * as relay from '../streams/relay.js';
 import * as exporter from '../streams/export.js';
 import * as subs from '../subtitles/index.js';
 import * as enigma2 from '../enigma2/index.js';
+import * as history from './history.js';
 
 const MAX_ITEMS = 300;
 
@@ -208,7 +209,35 @@ function additionEventForStream(streamId, stream) {
   return event;
 }
 
-async function saveItemsNow(items = [], { streamsById = null } = {}) {
+/**
+ * The snapshot of a title that is leaving the playlist. The stream is the
+ * best source; when it is already gone (deleted, expired) the newest addition
+ * event of that stream still knows the title.
+ */
+function removalEventFor(item, { stream = null, additions = [], reason = 'removed' } = {}) {
+  const last = additions.filter((event) => event.streamId === item.streamId)
+    .sort((a, b) => String(a.addedAt).localeCompare(String(b.addedAt))).pop() || null;
+  const meta = stream?.payload?.meta || stream?.meta || {};
+  const pick = (...values) => values.find((value) => value !== undefined && value !== null && String(value).trim() !== '');
+  const title = pick(stream?.title, stream?.name, last?.title);
+  if (!title) return null;
+  return history.normaliseRemoval({
+    eventId: crypto.randomUUID(),
+    streamId: item.streamId,
+    title,
+    year: pick(stream?.year, last?.year),
+    kind: pick(stream?.kind, last?.kind),
+    poster: pick(stream?.poster, last?.poster),
+    sourceId: pick(stream?.sourceId, stream?.source_id, last?.sourceId),
+    tmdbId: pick(stream?.tmdbId, stream?.tmdb_id, meta.tmdbId, meta.tmdb_id, last?.tmdbId),
+    imdbId: pick(stream?.imdbId, stream?.imdb_id, meta.imdbId, meta.imdb_id, last?.imdbId),
+    addedAt: pick(item.addedAt, last?.addedAt),
+    removedAt: new Date().toISOString(),
+    reason,
+  });
+}
+
+async function saveItemsNow(items = [], { streamsById = null, removalReason = 'removed' } = {}) {
   const previous = rawItems();
   const next = [];
   const seen = new Set();
@@ -243,13 +272,28 @@ async function saveItemsNow(items = [], { streamsById = null } = {}) {
   for (const event of additions) historyById.set(event.eventId, event);
   const additionHistory = [...historyById.values()];
 
+  // Titles leaving the playlist are remembered with a snapshot, whatever the
+  // reason: they stay out of the search results and the Discover rails until
+  // the user forgets them (see playlist/history.js).
+  const removals = [];
+  for (const item of previous) {
+    if (nextIds.has(item.streamId)) continue;
+    const supplied = streamsById instanceof Map ? streamsById.get(item.streamId) : null;
+    const stream = supplied || await store.getStream(item.streamId);
+    const event = removalEventFor(item, { stream, additions: additionHistory, reason: stream ? removalReason : 'stream-deleted' });
+    if (event) removals.push(event);
+  }
+
   // The config is the durable fallback when Postgres is not configured. The
   // standalone DB table mirrors it when present and deliberately survives a
   // stream deletion (there is no stream_id foreign key).
+  let removalHistory = history.listRemovals();
+  for (const event of removals) removalHistory = history.appendCapped(removalHistory, event, history.MAX_REMOVALS);
   persistPlaylist({
     items: next,
     removedStreamIds: [...removed],
     additionHistory,
+    ...(removals.length ? { removalHistory } : {}),
   }, 'the playlist order and addition history');
   if (additions.length) await repo.recordPlaylistAdditions(additions);
   return next;
@@ -337,6 +381,8 @@ export async function entries({ baseUrl = '' } = {}) {
       stream,
       urls: store.urlsFor(stream, baseUrl),
       session: session ? relay.publicSession(session) : null,
+      // How far it has been played across sessions; null until the first play.
+      watch: history.watchStateFor({ streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind }),
     });
   }
   return resolved;
@@ -369,12 +415,47 @@ export async function addItems(streamIds = [], { enabled = true } = {}) {
   return { items: added ? nextItems : items, added };
 }
 
-/** Remove one item (the stream itself stays in the library). */
-export async function removeItem(streamId) {
+/** Remove one item (the stream itself stays in the library; the title goes into the removal history). */
+export async function removeItem(streamId, { reason = 'removed' } = {}) {
   const items = await sync();
   const next = items.filter((item) => item.streamId !== String(streamId));
-  await saveItems(next);
+  await saveItems(next, { removalReason: reason });
   return { removed: items.length - next.length, items: next };
+}
+
+/** Titles that left the playlist, newest first. */
+export function removalHistory() {
+  return history.listRemovals().sort((a, b) => String(b.removedAt).localeCompare(String(a.removedAt)));
+}
+
+/**
+ * The titles the user already has or had — the current items plus the
+ * removals not yet forgotten — as a match index for hiding them from search
+ * results and the Discover rails (see history.matchKnown).
+ */
+export async function knownTitles() {
+  const items = await sync();
+  const additions = (Array.isArray(getConfig().playlist?.additionHistory) ? getConfig().playlist.additionHistory : [])
+    .map(normaliseAdditionEvent).filter(Boolean);
+  const snapshots = [];
+  for (const item of items) {
+    const stream = await store.getStream(item.streamId);
+    const last = additions.filter((event) => event.streamId === item.streamId).pop();
+    const meta = stream?.payload?.meta || stream?.meta || {};
+    const title = stream?.title || stream?.name || last?.title;
+    if (!title) continue;
+    snapshots.push({
+      streamId: item.streamId, title, year: stream?.year ?? last?.year, kind: stream?.kind || last?.kind,
+      tmdbId: stream?.tmdbId || meta.tmdbId || last?.tmdbId || null,
+      imdbId: stream?.imdbId || meta.imdbId || last?.imdbId || null,
+    });
+  }
+  return history.buildKnownIndex({ items: snapshots, removals: history.listRemovals() });
+}
+
+/** How far a playlist title has been played, from the relay's play records. */
+export function watchState(entry = {}) {
+  return history.watchStateFor(entry);
 }
 
 /**
@@ -769,6 +850,6 @@ export async function summary() {
 
 export default {
   name, token, tokenMatches, saveItems, sync, entries, enabledStreams, addItems, removeItem, additionHistory,
-  updateItem, reorder, assignTemplate, attachSubtitle, detachSubtitle, pushSubtitle, playlistText, zapRelayUrl, bouquet, summary,
+  removalHistory, knownTitles, watchState, updateItem, reorder, assignTemplate, attachSubtitle, detachSubtitle, pushSubtitle, playlistText, zapRelayUrl, bouquet, summary,
   configWritableNow,
 };

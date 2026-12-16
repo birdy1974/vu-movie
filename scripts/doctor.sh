@@ -85,7 +85,23 @@ if [ -n "$PATH_FF" ]; then
   dexec "ls -l $PATH_FF" | sed 's/^/              /'
   dexec "ffmpeg -hide_banner -version | head -1" | sed 's/^/         /'
 else
-  bad "ffmpeg is not in the container at all — rebuild it: docker compose build --no-cache && docker compose up -d"
+  bad "ffmpeg is not in the container at all"
+  # The vu-movie image cannot be built without ffmpeg (the Dockerfile checks
+  # `command -v ffmpeg` and fails), so a container without it is running some
+  # other image — or a damaged pull. Say which, from the image markers.
+  IMG=$(docker inspect -f '{{.Config.Image}}' "$CONTAINER" 2>/dev/null)
+  MARKERS=$(dexec 'for f in /usr/bin/tini /usr/bin/chromium /app/public/index.html /app/migrations; do [ -e "$f" ] && echo "$f"; done' | wc -l | tr -d ' ')
+  printf '         image: %s\n' "${IMG:-unknown}"
+  if [ "${MARKERS:-0}" -ge 3 ]; then
+    printf '         tini, chromium and /app/public are present, ffmpeg is not: this copy of the image is damaged or partly pulled.\n'
+    printf '         fix: docker compose pull && docker compose up -d --force-recreate   (or: docker compose build --no-cache && docker compose up -d)\n'
+  else
+    printf '         the vu-movie image markers (tini, chromium, /app/public) are missing too: this container is NOT running the vu-movie image\n'
+    printf '         (a plain node image with the source mounted, or a different image chosen in Container Manager).\n'
+    printf '         fix: recreate it from docker-compose.yml in this folder — docker compose up -d --build\n'
+    printf '              or, for the ready-made image: docker compose pull && docker compose up -d\n'
+  fi
+  printf '         a container outside the compose project also cannot resolve the "flaresolverr" / "db" service names (EAI_AGAIN / ENOTFOUND in the log).\n'
 fi
 
 if [ -n "$PATH_FF" ]; then

@@ -83,6 +83,24 @@ test('FlareSolverr failures are translated into a cause plus a fix', () => {
 
   // Transport vs HTTP: "is the container up" vs "is the URL right".
   assert.match(describeFlareSolverrError('connect ECONNREFUSED 172.20.0.4:8192'), /not reachable/);
+  assert.match(describeFlareSolverrError('connect ECONNREFUSED 172.20.0.4:8192', { endpoint: 'http://flaresolverr:8192/v1' }), /"flaresolverr" resolves but nothing answers/);
+
+  // The DNS failures are about *this* container's network, not about the solver:
+  // the compose service name only exists on the project's network.
+  const noAnswer = describeFlareSolverrError('TypeError: fetch failed <- Error [EAI_AGAIN]: getaddrinfo EAI_AGAIN flaresolverr', { endpoint: 'http://flaresolverr:8192/v1' });
+  assert.match(noAnswer, /DNS gave no answer for "flaresolverr"/);
+  assert.match(noAnswer, /EAI_AGAIN/);
+  assert.match(noAnswer, /compose network/);
+  assert.match(noAnswer, /http:\/\/<NAS-IP>:8193/);
+  assert.match(noAnswer, /next probe retries/);
+  assert.doesNotMatch(noAnswer, /not reachable/);
+  const noSuchHost = describeFlareSolverrError('getaddrinfo ENOTFOUND flaresolverr', { endpoint: 'http://flaresolverr:8192/v1' });
+  assert.match(noSuchHost, /"flaresolverr" does not exist on this network/);
+  assert.match(noSuchHost, /docker compose up -d flaresolverr/);
+  // A custom host name gets a resolvability check instead of the compose explanation.
+  const custom = describeFlareSolverrError('getaddrinfo EAI_AGAIN solver.lan', { endpoint: 'http://solver.lan:8191/v1' });
+  assert.match(custom, /getent hosts solver\.lan/);
+  assert.doesNotMatch(custom, /NAS-IP/);
   assert.match(describeFlareSolverrError('HTTP 500'), /HTTP 500/);
   assert.match(describeFlareSolverrError('HTTP 500'), /logs flaresolverr/);
   assert.match(describeFlareSolverrError('HTTP 404'), /FLARESOLVERR_URL/);

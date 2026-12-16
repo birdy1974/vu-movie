@@ -25,7 +25,7 @@ const FIND_TABS = ['title', 'url', 'browse'];
 const RESULT_VIEWS = ['list', 'poster', 'thumbnails'];
 
 const ui = {
-  search: { q: '', type: '', tabs: 'title', moviebox: true, url: '', urlTitle: '', urlYear: '', urlKind: 'movie', urlSeason: '', urlEpisode: '' },
+  search: { q: '', type: '', tabs: 'title', moviebox: true, includeKnown: false, url: '', urlTitle: '', urlYear: '', urlKind: 'movie', urlSeason: '', urlEpisode: '' },
   resultsView: 'poster',
   resultsSort: 'year-desc',
   titleFilter: '',
@@ -131,6 +131,10 @@ async function openPage(page, { force = false } = {}) {
       break;
     case 'list':
       await VMPlaylist.refresh();
+      break;
+    case 'hist':
+      await once('hist', () => VMHistory.init());
+      await VMHistory.refresh();
       break;
     case 'stream':
       await once('stream', initStream);
@@ -474,17 +478,41 @@ function discoveryCardMarkup(item, list) {
     ? `Matches ${item.matches} added title${item.matches === 1 ? '' : 's'}`
     : '';
   const overview = String(item.overview || '').trim();
-  return `<button type="button" class="discovery-card" data-discovery-pick data-title="${escapeHtml(title)}"
+  const known = knownTagMarkup(item.known);
+  return `<button type="button" class="discovery-card${item.known ? ' known' : ''}" data-discovery-pick data-title="${escapeHtml(title)}"
       data-kind="${kind}" data-year="${year}" aria-label="Search for ${escapeHtml(title)}">
     ${posterUrl ? `<img class="discovery-poster" src="${escapeHtml(posterUrl)}" alt="" loading="lazy">` : '<span class="discovery-poster placeholder" aria-hidden="true">🎬</span>'}
     <span class="discovery-copy">
       <b>${escapeHtml(title)}</b>
-      <span class="meta">${escapeHtml(details)}${rating ? ` · ${escapeHtml(rating)}` : ''}</span>
+      <span class="meta">${escapeHtml(details)}${rating ? ` · ${escapeHtml(rating)}` : ''}${known ? ` ${known}` : ''}</span>
       ${reason ? `<span class="discovery-reason">${escapeHtml(reason)}</span>` : ''}
       ${overview ? `<span class="discovery-overview">${escapeHtml(overview)}</span>` : ''}
     </span>
     <span class="discovery-select" aria-hidden="true">Search ↗</span>
   </button>`;
+}
+
+/**
+ * "In playlist" / "Removed on …" — the server's `known` annotation on a search
+ * result or Discover title (see playlist/history.js). Empty when unknown.
+ */
+function knownTagMarkup(known) {
+  if (!known?.state) return '';
+  if (known.state === 'in-playlist') return tag('in playlist', 'info');
+  const when = known.removedAt ? ` ${String(known.removedAt).slice(0, 10)}` : '';
+  return tag(`removed${when}`, 'warn');
+}
+
+/** "3 hidden (already in playlist or removed)" from a search/Discover answer. */
+function hiddenKnownText(hidden) {
+  const list = Array.isArray(hidden) ? hidden : [];
+  if (!list.length) return '';
+  const inPlaylist = list.filter((entry) => entry.state === 'in-playlist').length;
+  const removed = list.length - inPlaylist;
+  const parts = [];
+  if (inPlaylist) parts.push(`${inPlaylist} in the playlist`);
+  if (removed) parts.push(`${removed} removed earlier`);
+  return `${list.length} hidden (${parts.join(', ')})`;
 }
 
 function openDiscoveryModal(target = 'find') {
@@ -498,6 +526,7 @@ function openDiscoveryModal(target = 'find') {
       <label class="discovery-filter">Titles<select id="discovery-type"><option value="all">Movies + series</option><option value="movie">Movies</option><option value="series">Series</option></select></label>
       <label class="discovery-filter" id="discovery-window-filter">Trending<select id="discovery-window"><option value="week">This week</option><option value="day">Today</option></select></label>
       <button type="button" class="btn sm ghost" id="discovery-refresh">↻ Refresh</button>
+      <label class="discovery-filter check" title="Titles already in the playlist, or removed from it, are left out of these lists"><input type="checkbox" id="discovery-known"> Show titles I already have</label>
     </div>
     <div id="discovery-summary" class="meta" role="status" aria-live="polite">Loading titles…</div>
     <div id="discovery-results" class="discovery-grid"><div class="meta">Loading…</div></div>`;
@@ -521,6 +550,8 @@ function mountDiscoveryModal(body, target) {
   const typeSelect = $('#discovery-type', body);
   const windowSelect = $('#discovery-window', body);
   const windowFilter = $('#discovery-window-filter', body);
+  const knownToggle = $('#discovery-known', body);
+  let includeKnown = false;
 
   const renderState = () => {
     $$('[data-discovery-list]', body).forEach((button) => {
@@ -548,10 +579,12 @@ function mountDiscoveryModal(body, target) {
     const params = new URLSearchParams({ type });
     if (list === 'trending') params.set('window', window);
     params.set('limit', list === 'top10' ? '10' : '20');
+    if (includeKnown) params.set('includeKnown', 'true');
     try {
       const data = await api(`/api/discovery/${list}?${params}`, { silent: true, signal: controller.signal });
       if (current !== sequence) return;
       const items = Array.isArray(data.items) ? data.items : [];
+      const hiddenNote = hiddenKnownText(data.hidden);
       if (list === 'for-you') {
         if (summary) {
           const additions = Number(data.historyCount) || 0;
@@ -567,6 +600,7 @@ function mountDiscoveryModal(body, target) {
           ? `TMDB trending ${window === 'day' ? 'today' : 'this week'} · ${items.length} titles`
           : `TMDB top-rated titles · ${items.length} titles`;
       }
+      if (summary && hiddenNote) summary.textContent = `${summary.textContent} · ${hiddenNote}`;
       if (results) {
         results.innerHTML = items.length
           ? items.map((item) => discoveryCardMarkup(item, list)).filter(Boolean).join('')
@@ -585,6 +619,7 @@ function mountDiscoveryModal(body, target) {
   }));
   typeSelect?.addEventListener('change', () => { type = typeSelect.value; load(); });
   windowSelect?.addEventListener('change', () => { window = windowSelect.value; load(); });
+  knownToggle?.addEventListener('change', () => { includeKnown = knownToggle.checked; load(); });
   $('#discovery-refresh', body)?.addEventListener('click', load);
   body.addEventListener('click', (event) => {
     const settings = event.target.closest('[data-discovery-settings]');
@@ -721,6 +756,7 @@ function beginSearch(query) {
   state.searched = false;
   state.results = [];
   state.groups = [];
+  state.hiddenKnown = [];
   state.providerErrors = [];
   ui.titleFilter = '';
   ui.titlePick = '';
@@ -754,16 +790,19 @@ async function doSearch() {
     if (ui.search.type) params.set('type', ui.search.type);
     if (state.selectedSources.length && state.selectedSources.length !== state.sources.length) params.set('sources', state.selectedSources.join(','));
     params.set('moviebox', ui.search.moviebox ? 'true' : 'false');
+    if (ui.search.includeKnown) params.set('includeKnown', 'true');
     const data = await searchProgressively(params, { seq, hint });
     if (seq !== searchSeq) return;
     state.searching = null;
     state.searchError = null;
     state.searched = true;
     state.results = data.results || [];
+    state.hiddenKnown = data.hidden || [];
     state.providerErrors = data.providerErrors || [];
     renderFindErrors(state.providerErrors);
     renderResults();
     if (hint) hint.textContent = `${state.results.length} result(s) on ${new Set(state.results.map((r) => r.sourceId)).size} provider(s)`;
+    renderHiddenKnown();
     renderBrowseLinks();
   } catch (error) {
     // An aborted search was replaced by a newer one: it owns the panel now.
@@ -824,6 +863,26 @@ function searchProgressively(params, { seq, hint }) {
       stream.abort();
       finish(() => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
     }, { once: true });
+  });
+}
+
+/**
+ * The "N hidden (already in playlist / removed)" line under the Find
+ * results, with the switch that shows them again. Movies already in the
+ * playlist, or removed from it, are left out by the server unless asked.
+ */
+function renderHiddenKnown() {
+  const host = $('#find-known');
+  if (!host) return;
+  const note = hiddenKnownText(state.hiddenKnown);
+  if (!note && !ui.search.includeKnown) { host.innerHTML = ''; host.classList.add('hide'); return; }
+  host.classList.remove('hide');
+  host.innerHTML = ui.search.includeKnown
+    ? `Titles already in the playlist, or removed from it, are shown and tagged. <button type="button" class="btn sm ghost" data-known-toggle>Hide them again</button>`
+    : `${escapeHtml(note)} — already in the playlist or removed from it. <button type="button" class="btn sm ghost" data-known-toggle>Show them</button>`;
+  $('[data-known-toggle]', host)?.addEventListener('click', () => {
+    ui.search.includeKnown = !ui.search.includeKnown;
+    doSearch();
   });
 }
 
@@ -1046,6 +1105,7 @@ function resultGroupMarkup(group) {
       <div class="result-title">${escapeHtml(group.title)}${group.year ? ` <span class="mut">(${group.year})</span>` : ''}</div>
       <div class="result-meta">
         ${tag(group.kind || 'movie', group.kind === 'series' ? 'alt' : '')}
+        ${knownTagMarkup(group.entries.map((entry) => entry.known).find(Boolean))}
         ${rating ? tag(`★ ${rating.toFixed(1)}`, 'ok') : ''}
         ${meta ? tag(String(meta).slice(0, 10)) : ''}
         ${genres.map((genre) => tag(genre)).join('')}
@@ -4388,7 +4448,8 @@ async function mobileSearch() {
         ${providers.length > 1 ? `<div class="row mob-provider-label">${providerChipsMarkup(group, { attr: 'data-mprovider' })}</div>` : ''}
       </div>`;
     }).join('') : '<div class="meta">nothing found</div>';
-    mobileHint(`${state.mobile.results.length} title(s)`);
+    const hiddenNote = hiddenKnownText(data.hidden);
+    mobileHint(`${state.mobile.results.length} title(s)${hiddenNote ? ` · ${hiddenNote}` : ''}`);
   } catch (error) {
     mobileHint(error.message);
     const host = $('#mob-results');

@@ -41,6 +41,7 @@ import * as metadata from '../metadata/index.js';
 import { ensureStreamPlot, rememberEnrichedPlot } from '../metadata/plots.js';
 import * as discovery from '../metadata/discovery.js';
 import * as playlist from '../playlist/index.js';
+import { partitionKnown } from '../playlist/history.js';
 import { reconfigurePlaylistMaintenance, kickPlaylistPrewarm } from '../playlist/maintenance.js';
 import { ensureStreamReady, prewarmStream, markStreamVerified } from '../streams/recovery.js';
 import { getReadiness } from '../streams/readiness.js';
@@ -592,11 +593,31 @@ router.get('/poster', wrap(async (req, res) => {
   }).end(image.body);
 }));
 
+/**
+ * `?includeKnown=true` shows titles that are already in the playlist or were
+ * removed from it; by default those movies are left out of the results and
+ * reported under `hidden` (see playlist/history.js).
+ */
+function wantsKnown(req) {
+  return ['true', '1', 'yes'].includes(String(req.query.includeKnown || '').toLowerCase());
+}
+
+/** The known-title index, or an empty one when the playlist cannot be read (search must not fail for it). */
+async function knownIndexFor() {
+  try {
+    return await playlist.knownTitles();
+  } catch (err) {
+    logError('find', 'could not read the playlist to hide known titles', err);
+    return null;
+  }
+}
+
 router.get('/find/search', wrap(async (req, res) => {
   const q = String(req.query.q || '').trim();
   if (!q) return res.status(400).json({ ok: false, error: 'q is required' });
   const request = requestAbortSignal(req, res);
   try {
+    const known = await knownIndexFor();
     const outcome = await registry.searchAll(q, {
       type: req.query.type || null,
       sources: req.query.sources === undefined ? null : String(req.query.sources).split(',').filter(Boolean),
@@ -610,7 +631,11 @@ router.get('/find/search', wrap(async (req, res) => {
       // Never expose an untrusted remote poster directly to the browser.
       poster: result.poster ? (posterProxyUrl(result.poster, result.url) || '') : '',
     }));
-    res.json({ ok: true, query: q, results: withProxiedPosters, providerErrors: outcome.providerErrors });
+    const split = partitionKnown(withProxiedPosters, known, { includeKnown: wantsKnown(req) });
+    res.json({
+      ok: true, query: q, results: split.results, providerErrors: outcome.providerErrors,
+      hidden: split.hiddenKnown, includeKnown: wantsKnown(req),
+    });
   } finally {
     request.dispose();
   }
@@ -645,6 +670,8 @@ router.get('/find/search/stream', wrap(async (req, res) => {
   const keepAlive = setInterval(() => send('ping', { t: Date.now() }), 15000);
   try {
     send('start', { query: q });
+    const known = await knownIndexFor();
+    const includeKnown = wantsKnown(req);
     const outcome = await registry.searchAll(q, {
       type: req.query.type || null,
       sources: req.query.sources === undefined ? null : String(req.query.sources).split(',').filter(Boolean),
@@ -652,11 +679,16 @@ router.get('/find/search/stream', wrap(async (req, res) => {
       signal: request.signal,
       detailed: true,
       onSource: ({ sourceId, sourceName, results, error, pending }) => send('source', {
-        sourceId, sourceName, pending, results: proxied(results), error: error || null,
+        sourceId, sourceName, pending, error: error || null,
+        results: partitionKnown(proxied(results), known, { includeKnown }).results,
       }),
     });
     if (request.signal.aborted) return;
-    send('done', { ok: true, query: q, results: proxied(outcome.results), providerErrors: outcome.providerErrors });
+    const split = partitionKnown(proxied(outcome.results), known, { includeKnown });
+    send('done', {
+      ok: true, query: q, results: split.results, providerErrors: outcome.providerErrors,
+      hidden: split.hiddenKnown, includeKnown,
+    });
   } catch (err) {
     if (!request.signal.aborted) send('error', { ok: false, error: errorText(err) });
   } finally {
@@ -1513,11 +1545,22 @@ router.get('/discovery/:list', wrap(async (req, res) => {
       error: 'TMDB API key is not configured. Add it in Settings → Metadata to load trending, Top 10, and personalized recommendations.',
     });
   }
+  // The rails are for finding something new: titles already in the playlist,
+  // or removed from it, are left out and the list is topped up from the
+  // cached source so Top 10 stays ten.
+  const known = await knownIndexFor();
+  const includeKnown = wantsKnown(req);
+  const overfetch = known?.size && !includeKnown ? Math.min(50, limit + known.size) : limit;
   let result;
-  if (list === 'trending') result = await discovery.trendingTitles({ type, window, limit });
-  else if (list === 'top10') result = await discovery.topTenTitles({ type, limit });
-  else result = await discovery.playlistRecommendations(history, { type, limit });
-  res.json({ ok: true, list, ...result });
+  if (list === 'trending') result = await discovery.trendingTitles({ type, window, limit: overfetch });
+  else if (list === 'top10') result = await discovery.topTenTitles({ type, limit: overfetch });
+  else result = await discovery.playlistRecommendations(history, { type, limit: overfetch });
+  const split = partitionKnown(result.items || [], known, { includeKnown });
+  res.json({
+    ok: true, list, ...result,
+    items: split.results.slice(0, limit),
+    hidden: split.hiddenKnown, includeKnown,
+  });
 }));
 
 router.get('/metadata/tmdb', wrap(async (req, res) => {

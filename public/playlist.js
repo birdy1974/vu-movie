@@ -560,6 +560,22 @@ const VMPlaylist = (() => {
     return true;
   }
 
+  /**
+   * "seen 100%" / "played 41%" from the viewing summary the server keeps per
+   * title (play head vs length, measured on the relay — see
+   * playlist/history.js). Nothing until the title has been played once.
+   */
+  function watchTagMarkup(watch) {
+    if (!watch || !watch.plays) return '';
+    const mins = Math.round((watch.playheadSec || 0) / 60);
+    const when = watch.lastPlayedAt ? ` · last ${String(watch.lastPlayedAt).slice(0, 10)}` : '';
+    if (watch.percent === null || watch.percent === undefined) {
+      return `<span title="played for ${mins} min — the length of the movie is not known yet, so no percentage${when}">${tag(`played ${mins} min`)}</span>`;
+    }
+    const title = `${watch.seen ? 'seen' : 'played'} ${watch.percent}% (${mins} min of ${Math.round((watch.durationSec || 0) / 60)}) in ${watch.plays} session(s)${when}`;
+    return `<span title="${escapeHtml(title)}">${tag(`${watch.seen ? '✓ seen' : 'played'} ${watch.percent}%`, watch.seen ? 'ok' : 'info')}</span>`;
+  }
+
   function rowMarkup(item, index) {
     const meta = [
       item.year ? String(item.year) : '',
@@ -574,6 +590,7 @@ const VMPlaylist = (() => {
       : tag('no subtitle');
     const templateTag = item.hasTemplate ? tag(templateLabel(item), 'alt') : tag(templateLabel(item));
     const session = item.session ? tag(`${item.session.clients || 0} client(s)`, 'info') : '';
+    const watch = watchTagMarkup(item.watch);
     const health = healthOf(item.streamId);
     const broken = ['dead', 'expired'].includes(health?.state)
       || readinessOf(item.streamId)?.state === 'failed';
@@ -590,7 +607,7 @@ const VMPlaylist = (() => {
       <div class="pl-main">
         <div class="pl-title">${escapeHtml(item.title || 'Untitled')}${item.year ? ` <span class="mut">(${item.year})</span>` : ''}</div>
         <div class="meta">${escapeHtml(meta || '—')}</div>
-        <div class="pl-tags">${templateTag}${subtitle}${session}<span class="pl-health" data-pl-health="${escapeHtml(item.streamId)}">${healthCellMarkup(item)}</span></div>
+        <div class="pl-tags">${templateTag}${subtitle}${session}${watch}<span class="pl-health" data-pl-health="${escapeHtml(item.streamId)}">${healthCellMarkup(item)}</span></div>
       </div>
       ${templateSelect(item)}
       <div class="pl-actions">
@@ -1295,6 +1312,7 @@ const VMPlaylist = (() => {
 
   function wire() {
     $('#btn-list-refresh')?.addEventListener('click', () => refresh().then(() => toast('Playlist reloaded', 'ok', 2500)));
+    $('#btn-list-removed')?.addEventListener('click', () => { VMHistory.setView('removed'); go('hist'); });
     $('#btn-list-check')?.addEventListener('click', () => checkStreams());
     $('#btn-list-prepare')?.addEventListener('click', () => prepareStreams());
     $('#btn-list-enable-all')?.addEventListener('click', () => setAllEnabled(true));

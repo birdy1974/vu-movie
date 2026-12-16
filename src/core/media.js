@@ -21,6 +21,7 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { log, logError, truncate } from './log.js';
 import { getConfig } from './config.js';
+import { runtimeFacts, explainMissingFfmpeg } from './runtime.js';
 
 export const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
 export const FFPROBE = process.env.FFPROBE_PATH || 'ffprobe';
@@ -248,6 +249,16 @@ async function checkBinariesNow() {
   } else if (ffmpeg.kind === 'timeout') {
     log.error('hwaccel', 'ffmpeg did not answer in time — this is a TIMEOUT, not a missing binary', {
       timeoutMs: BIN_TIMEOUT_MS, attempts: ffmpeg.attempts, retryInMs: BIN_RECHECK_MS,
+    });
+  } else if (ffmpeg.kind === 'missing') {
+    // Every candidate path was ENOENT. The image cannot be built without
+    // ffmpeg, so say where this process really runs instead of only "missing".
+    const facts = runtimeFacts();
+    log.error('hwaccel', 'ffmpeg is not usable — scanning works, but NOTHING can be streamed or transcoded', {
+      error: ffmpeg.error,
+      why: explainMissingFfmpeg(facts),
+      runtime: { inContainer: facts.inContainer, vuMovieImage: facts.looksLikeVuMovieImage, FFMPEG_PATH: facts.ffmpegPathEnv, PATH: facts.pathDirs.join(':') },
+      attempts: ffmpeg.attempts,
     });
   } else {
     log.error('hwaccel', 'ffmpeg is not usable — scanning works, but NOTHING can be streamed or transcoded', {
@@ -682,6 +693,9 @@ export async function diagnoseFfmpeg({ device = null } = {}) {
     driEntries: (() => { try { return fs.readdirSync('/dev/dri'); } catch { return []; } })(),
     drivers: [],
     elapsedMs: 0,
+    // Where this process runs — the first thing to look at when ffmpeg is
+    // missing, because the image itself always has it.
+    runtime: runtimeFacts(),
   };
 
   if (report.ok && report.devicePresent) {
@@ -710,7 +724,9 @@ export async function diagnoseFfmpeg({ device = null } = {}) {
         : `ffmpeg works, but ${target} is not in the container — pass /dev/dri through (docker-compose devices:)`))
     : (binaries.ffmpeg.kind === 'timeout'
       ? `ffmpeg exists but did not answer within ${Math.round(BIN_TIMEOUT_MS / 1000)} s — the NAS is slow right now, the app retries automatically`
-      : String(binaries.ffmpeg.error || 'ffmpeg is not available'));
+      : binaries.ffmpeg.kind === 'missing'
+        ? `${binaries.ffmpeg.error} — ${explainMissingFfmpeg(report.runtime)}`
+        : String(binaries.ffmpeg.error || 'ffmpeg is not available'));
   return report;
 }
 

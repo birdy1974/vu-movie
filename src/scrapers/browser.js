@@ -1121,8 +1121,28 @@ export function describeFlareSolverrError(error, { endpoint = null } = {}) {
       + 'Run `docker compose logs flaresolverr`; in Docker this is almost always /dev/shm still at the 64 MB default '
       + '(add `shm_size: 512m` to the flaresolverr service) or a memory limit below ~1 GB';
   }
-  if (/ECONNREFUSED|ECONNRESET|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|socket hang up|fetch failed|terminated/i.test(message)) {
-    return `FlareSolverr is not reachable${where} (${short(120)}) — start the flaresolverr container (\`docker compose up -d flaresolverr\`) or fix FLARESOLVERR_URL`;
+  // The three transport failures mean three different things, and the DNS
+  // ones are about *this* container's network, not about FlareSolverr:
+  //   EAI_AGAIN     the resolver gave no answer — the host name is not known
+  //                 where this process runs (the compose service name only
+  //                 exists on the project's network) or DNS is down;
+  //   ENOTFOUND     the resolver said "no such host" — same cause, firm answer;
+  //   ECONNREFUSED  the name resolved and nothing listens — the sidecar is
+  //                 down, still starting, or crash-looping.
+  const host = (() => { try { return new URL(endpoint || '').hostname || null; } catch { return null; } })();
+  const named = host ? `"${host}"` : 'the FlareSolverr host';
+  const serviceName = !host || host === 'flaresolverr';
+  const networkFix = serviceName
+    ? 'that name only resolves for containers on the compose network (vu-movie); when the app runs outside the compose project (Container Manager "Image → Run", another project, or on the host) point FLARESOLVERR_URL at the published port instead: http://<NAS-IP>:8193'
+    : `check that ${named} is spelled right in FLARESOLVERR_URL and resolvable from inside the vu-movie container (docker exec vu-movie getent hosts ${host})`;
+  if (/EAI_AGAIN/i.test(message)) {
+    return `DNS gave no answer for ${named}${where} (EAI_AGAIN) — ${networkFix}; if the app *is* on the compose network, DNS itself was not ready (NAS just booted?) and the next probe retries`;
+  }
+  if (/ENOTFOUND/i.test(message)) {
+    return `${named} does not exist on this network${where} (ENOTFOUND) — ${networkFix}; on the compose network it means the flaresolverr container is not running (docker compose up -d flaresolverr)`;
+  }
+  if (/ECONNREFUSED|ECONNRESET|EHOSTUNREACH|socket hang up|fetch failed|terminated/i.test(message)) {
+    return `FlareSolverr is not reachable${where} (${short(120)}) — ${named} resolves but nothing answers there: start the flaresolverr container (\`docker compose up -d flaresolverr\`), wait for its Chromium (up to a minute on a NAS) or fix FLARESOLVERR_URL`;
   }
   if (/timed out|timeout|maxtimeout|readtimeout/i.test(message)) {
     return `FlareSolverr timed out solving the challenge${where} (${short(120)}) — the solver container is slow or starved of CPU/RAM; see \`docker compose logs flaresolverr\``;
@@ -1156,7 +1176,7 @@ export async function probeFlareSolverrHealth({ timeoutMs = 3000, signal = null 
     const defaultUrl = DEFAULT_FLARESOLVERR_URL;
     try {
       const probe = await request(`${defaultUrl}/health`, {
-        method: 'GET', timeoutMs: Math.min(timeoutMs, 2000), retries: 0, json: true, allowFailure: true, signal,
+        method: 'GET', timeoutMs: Math.min(timeoutMs, 2000), retries: 0, json: true, allowFailure: true, quiet: true, signal,
       });
       if (probe.ok) {
         return { configured: false, issue: flaresolverrConfigIssue(), defaultReachable: true, defaultUrl, version: probe.data?.version || null };
@@ -1166,7 +1186,10 @@ export async function probeFlareSolverrHealth({ timeoutMs = 3000, signal = null 
   }
   try {
     const healthUrl = endpoint.replace(/\/v1$/, '/health');
-    const probe = await request(healthUrl, { method: 'GET', timeoutMs, retries: 0, json: true, allowFailure: true, signal });
+    // quiet: a probe that fails is reported by the caller (boot line, /api/health,
+    // the UI) with the cause and the fix — the generic "GET flaresolverr failed
+    // permanently" ERROR from the transport only added noise above it.
+    const probe = await request(healthUrl, { method: 'GET', timeoutMs, retries: 0, json: true, allowFailure: true, quiet: true, signal });
     if (probe.ok) return { configured: true, ok: true, version: probe.data?.version || probe.data?.message || 'ok', url: healthUrl };
     if (probe.status === 404) return { configured: true, ok: true, version: 'unknown (no /health endpoint)', url: healthUrl };
     return { configured: true, ok: false, error: describeFlareSolverrError(probe.data?.message || `HTTP ${probe.status}`, { endpoint: healthUrl }) };
