@@ -628,9 +628,14 @@ function mountDiscoveryModal(body, target, initialList = 'trending') {
       button.setAttribute('aria-pressed', String(active));
     });
     if (windowFilter) windowFilter.classList.toggle('hide', list !== 'trending');
-    // The watchlist is about what is still to be added, so known titles are
-    // tagged there, never hidden — the toggle has nothing to do.
-    if (knownToggle) knownToggle.closest('label')?.classList.toggle('hide', list === 'watchlist');
+    // On the watchlist "already have" means in the playlist (an episode of
+    // the show counts) or removed from it — being on Watcharr's list itself
+    // hides nothing there.
+    if (knownToggle) {
+      knownToggle.closest('label')?.setAttribute('title', list === 'watchlist'
+        ? 'Titles already in the playlist (for a show: any episode of it), or removed from it, are left out of the watchlist'
+        : 'Titles already in the playlist, or removed from it, are left out of these lists');
+    }
   };
 
   const showError = (error) => {
@@ -671,7 +676,8 @@ function mountDiscoveryModal(body, target, initialList = 'trending') {
       } else if (summary && list === 'watchlist') {
         const inPlaylist = items.filter((item) => item.known?.state === 'in-playlist').length;
         const watching = items.filter((item) => String(item.status || '').toUpperCase() === 'WATCHING').length;
-        summary.textContent = `Watcharr watchlist · ${items.length} title${items.length === 1 ? '' : 's'}${watching ? ` (${watching} show${watching === 1 ? '' : 's'} being watched — next episode shown` : ''}${inPlaylist ? `${watching ? ', ' : ' ('}${inPlaylist} already in the playlist` : ''}${watching || inPlaylist ? ')' : ''}${data.fetchedAt ? ` · synced ${String(data.fetchedAt).slice(0, 16).replace('T', ' ')}` : ''}`;
+        const notes = [watching ? `${watching} show${watching === 1 ? '' : 's'} being watched — next episode shown` : '', inPlaylist ? `${inPlaylist} already in the playlist` : ''].filter(Boolean);
+        summary.textContent = `Watcharr watchlist · ${items.length} of ${Number(data.total) || items.length} title${(Number(data.total) || items.length) === 1 ? '' : 's'}${notes.length ? ` (${notes.join(', ')})` : ''}${data.fetchedAt ? ` · synced ${String(data.fetchedAt).slice(0, 16).replace('T', ' ')}` : ''}`;
       } else if (summary) {
         summary.textContent = list === 'trending'
           ? `TMDB trending ${window === 'day' ? 'today' : 'this week'} · ${items.length} titles`
@@ -681,7 +687,7 @@ function mountDiscoveryModal(body, target, initialList = 'trending') {
       if (results) {
         results.innerHTML = items.length
           ? items.map((item) => discoveryCardMarkup(item, list)).filter(Boolean).join('')
-          : `<div class="meta">${list === 'for-you' && Number(data.historyCount) === 0 ? 'Your playlist-addition history is empty for this filter.' : list === 'watchlist' ? 'Nothing is PLANNED or being watched in Watcharr for this filter.' : 'No titles in this list right now.'}</div>`;
+          : `<div class="meta">${list === 'for-you' && Number(data.historyCount) === 0 ? 'Your playlist-addition history is empty for this filter.' : list === 'watchlist' ? (Number(data.total) > 0 ? `All ${data.total} title${data.total === 1 ? ' is' : 's are'} already in the playlist or removed from it — tick “Show titles I already have” to see them.` : 'Nothing is PLANNED or being watched in Watcharr for this filter.') : 'No titles in this list right now.'}</div>`;
       }
     } catch (error) {
       if (error?.name === 'AbortError' || current !== sequence) return;

@@ -224,7 +224,9 @@ permissions, Container Manager project import, firewall, where the data lives).
   Watcharr**, applied once per title, the removal shows as *finished
   (Watcharr)*); and what is PLANNED there is the **☑ Watcharr watchlist** button
   in Search (and a tab of the Discover dialog) — click a title to search the
-  sources for it. With **Sync automatically** on, a pass runs 3 s after
+  sources for it; what is already in the playlist (for a show: any episode of
+  it) or was removed from it is left out until you tick **Show titles I
+  already have**. With **Sync automatically** on, a pass runs 3 s after
   start, every *N* minutes (0 = timer off) and a few seconds after a title is
   seen or added; off means *manual only*. Either way **👁 preview** lists what
   a pass would do (FINISHED/PLANNED pushes, playlist items to disable/remove,
