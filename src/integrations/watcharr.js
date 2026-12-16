@@ -10,6 +10,10 @@
  *                                poster_path,imdb_id}}]   (no ?page = whole list)
  *   POST /api/watched         {contentType:'movie'|'tv', tmdbId, status, watchedDate}
  *   PUT  /api/watched/:id     {status}
+ *   POST /api/watched/episode {watchedId, seasonNumber, episodeNumber, status}
+ *                             → {watchedEpisode, statusChangedHookResponse:{newShowStatus}}
+ *   (a show's entry in GET /api/watched carries watchedEpisodes[] and
+ *    watchedSeasons[] with {seasonNumber, episodeNumber, status, updatedAt})
  *   every call: header  Authorization: <token>   (no "Bearer")
  *
  * Statuses: FINISHED, WATCHING, PLANNED, HOLD, DROPPED.
@@ -40,10 +44,18 @@
  * title+year is resolved through TMDB once and cached, and titles that cannot
  * be resolved are listed as "unmatched" instead of guessed.
  *
+ * Series: a stream is one episode ("The Wire S01E02", season/episode on the
+ * stream or parsed from the title). An episode seen here → that episode
+ * FINISHED in Watcharr under the show's entry (created as WATCHING when
+ * missing); the show itself is set to FINISHED once every episode TMDB lists
+ * is FINISHED. Watcharr → here per episode as well: an episode FINISHED there
+ * tags/disables/removes *that* playlist item, and a show that is WATCHING
+ * there is offered with its next unseen episode (Search tag, watchlist rail).
+ *
  * Persistent state (config `watcharr.state`, stripped from publicConfig):
- *   pushed   { "<type>:<tmdbId>": { status, at } }  what we told Watcharr, so
- *            a title the user later deleted there is not pushed again
- *   applied  [ "<type>:<tmdbId>" ]  onFinished already carried out
+ *   pushed   { "<type>:<tmdbId>[:sSeE]": { status, at } }  what we told
+ *            Watcharr, so a title the user later deleted there is not pushed again
+ *   applied  [ "<type>:<tmdbId>[:sSeE]" ]  onFinished already carried out
  */
 
 import { getConfig, saveConfig } from '../core/config.js';
@@ -185,6 +197,13 @@ export class WatcharrClient {
   updateWatched(id, { status }) {
     return this.request('PUT', `/watched/${encodeURIComponent(id)}`, { status });
   }
+
+  /** Set one episode of a show (idempotent on Watcharr's side). */
+  setEpisode(watchedId, { season, episode, status = 'FINISHED' }) {
+    return this.request('POST', '/watched/episode', {
+      watchedId: Number(watchedId), seasonNumber: Number(season), episodeNumber: Number(episode), status,
+    });
+  }
 }
 
 /** One Watcharr entry → { id, tmdbId, imdbId, type, status, title, year, poster, overview, updatedAt, createdAt }. */
@@ -204,10 +223,93 @@ export function normaliseRemote(entry) {
     overview: content.overview || '',
     createdAt: entry.createdAt || null,
     updatedAt: entry.updatedAt || entry.createdAt || null,
+    // Shows: "s1e2" → { id, status, updatedAt }, and the seasons marked as a whole.
+    episodes: new Map((Array.isArray(entry.watchedEpisodes) ? entry.watchedEpisodes : [])
+      .filter((ep) => Number(ep?.seasonNumber) >= 0 && Number(ep?.episodeNumber) > 0)
+      .map((ep) => [episodeKey(ep.seasonNumber, ep.episodeNumber), { id: ep.id || null, status: STATUSES.includes(ep.status) ? ep.status : 'FINISHED', updatedAt: ep.updatedAt || ep.createdAt || null }])),
+    seasons: new Map((Array.isArray(entry.watchedSeasons) ? entry.watchedSeasons : [])
+      .filter((se) => Number(se?.seasonNumber) >= 0)
+      .map((se) => [Number(se.seasonNumber), STATUSES.includes(se.status) ? se.status : 'FINISHED'])),
   };
 }
 
 const remoteKey = (type, tmdbId) => `${type === 'series' || type === 'tv' ? 'series' : 'movie'}:${tmdbId}`;
+const episodeKey = (season, episode) => `s${Number(season)}e${Number(episode)}`;
+
+/** Is this episode FINISHED in Watcharr — on its own, through its season, or through the whole show? */
+function episodeFinished(entry, season, episode) {
+  if (!entry) return false;
+  if (entry.status === 'FINISHED') return true;
+  if (entry.seasons?.get(Number(season)) === 'FINISHED') return true;
+  return entry.episodes?.get(episodeKey(season, episode))?.status === 'FINISHED';
+}
+
+/* ------------------------------------------------------------------ TMDB: what a show consists of */
+
+const SEASONS_TTL = 24 * 3600;
+const seasonsMemo = new Map();
+
+/**
+ * [{ season, episodeCount }] of a show (specials/season 0 left out), cached a
+ * day; null when TMDB is not configured or fails. Drives "next episode" and
+ * "the whole show is finished".
+ */
+export async function showSeasons(tmdbId, { fetchSeasons = tmdb.getTVSeasons, configured = tmdb.isConfigured } = {}) {
+  if (!tmdbId) return null;
+  const key = `watcharr:seasons:v1:${tmdbId}`;
+  if (seasonsMemo.has(key)) return seasonsMemo.get(key);
+  const cached = await repo.cacheGet(key);
+  if (cached?.seasons) { seasonsMemo.set(key, cached.seasons); return cached.seasons; }
+  if (!configured()) return null;
+  try {
+    const seasons = (await fetchSeasons(tmdbId))
+      .filter((se) => se.season > 0 && se.episodeCount > 0)
+      .map((se) => ({ season: se.season, episodeCount: se.episodeCount }));
+    await repo.cacheSet(key, { seasons }, SEASONS_TTL);
+    seasonsMemo.set(key, seasons);
+    return seasons;
+  } catch (err) {
+    log.warn('watcharr', `TMDB seasons of ${tmdbId} failed`, { error: errorText(err) });
+    return null;
+  }
+}
+
+/**
+ * Where a show stands in Watcharr: `{ status, finished, last, next, complete,
+ * total }` — `last` = the highest FINISHED episode, `next` = the first one
+ * after it that is not FINISHED (from TMDB's episode counts; without them the
+ * episode after `last`, flagged `guessed`), `complete` = every listed episode
+ * is FINISHED.
+ */
+export function progressOf(entry, seasons = null) {
+  const done = new Set();
+  if (entry) {
+    for (const [key, ep] of entry.episodes || []) if (ep.status === 'FINISHED') done.add(key);
+    for (const [season, status] of entry.seasons || []) {
+      if (status !== 'FINISHED') continue;
+      const count = seasons?.find((se) => se.season === season)?.episodeCount || 0;
+      for (let e = 1; e <= count; e += 1) done.add(episodeKey(season, e));
+    }
+  }
+  const parse = (key) => { const m = /^s(\d+)e(\d+)$/.exec(key); return { season: Number(m[1]), episode: Number(m[2]) }; };
+  const finishedList = [...done].map(parse).sort((a, b) => a.season - b.season || a.episode - b.episode);
+  const last = finishedList[finishedList.length - 1] || null;
+  const total = seasons ? seasons.reduce((sum, se) => sum + se.episodeCount, 0) : null;
+  let next = null;
+  let complete = false;
+  if (entry?.status === 'FINISHED') complete = true;
+  else if (seasons) {
+    outer: for (const se of seasons) {
+      for (let e = 1; e <= se.episodeCount; e += 1) {
+        if (!done.has(episodeKey(se.season, e))) { next = { season: se.season, episode: e }; break outer; }
+      }
+    }
+    complete = !next && total > 0 && finishedList.length >= total;
+  } else if (last) next = { season: last.season, episode: last.episode + 1, guessed: true };
+  else next = { season: 1, episode: 1, guessed: true };
+  if (complete) next = null;
+  return { status: entry?.status || null, finished: finishedList.length, last, next, complete, total };
+}
 
 /* ------------------------------------------------------------------ TMDB resolution */
 
@@ -220,9 +322,10 @@ const tmdbMemo = new Map();
  */
 export async function resolveTmdbId(subject = {}, { search = tmdb.searchTMDB, configured = tmdb.isConfigured } = {}) {
   if (subject.tmdbId && /^\d+$/.test(String(subject.tmdbId))) return String(subject.tmdbId);
-  const title = String(subject.title || '').trim();
-  if (!title || !configured()) return null;
   const kind = history.kindOf(subject.kind);
+  // An episode's stream is named after the episode; the show is what TMDB knows.
+  const title = String(kind === 'series' ? history.showTitle(subject.title) : subject.title || '').trim();
+  if (!title || !configured()) return null;
   const year = Number(subject.year) || null;
   const key = `watcharr:tmdb:v1:${kind}|${history.canonicalTitle(title)}|${year || ''}`;
   if (tmdbMemo.has(key)) return tmdbMemo.get(key);
@@ -266,24 +369,52 @@ function clientFor(cfg = settings()) {
   return client;
 }
 
-/** FINISHED/DROPPED titles in Watcharr, for the known-title index (empty when pullHide is off). */
+/** TMDB season lists fetched in the last pass, by tmdbId (for progress without I/O). */
+let seasonsSeen = new Map();
+
+/**
+ * Titles Watcharr knows, for the known-title index (empty when pullHide is
+ * off): FINISHED/DROPPED movies and shows (seen elsewhere), plus WATCHING /
+ * PLANNED shows with their progress — those only tag a search result with
+ * the next episode, they hide nothing.
+ */
 export function seenTitles() {
   if (!settings().enabled || !settings().pullHide) return [];
-  return [...remote.entries.values()].filter((entry) => SEEN_STATUSES.includes(entry.status)).map((entry) => ({
-    tmdbId: entry.tmdbId, imdbId: entry.imdbId, title: entry.title, year: entry.year, kind: entry.type,
-    status: entry.status, at: entry.updatedAt, source: 'watcharr', watcharrId: entry.id,
-  }));
+  const out = [];
+  for (const entry of remote.entries.values()) {
+    const seen = SEEN_STATUSES.includes(entry.status);
+    if (!seen && entry.type !== 'series') continue;
+    if (!seen && !['WATCHING', 'PLANNED', 'HOLD'].includes(entry.status)) continue;
+    out.push({
+      tmdbId: entry.tmdbId, imdbId: entry.imdbId, title: entry.title, year: entry.year, kind: entry.type,
+      status: entry.status, at: entry.updatedAt, source: 'watcharr', watcharrId: entry.id,
+      ...(entry.type === 'series' ? { progress: publicProgress(progressOf(entry, seasonsSeen.get(entry.tmdbId) || null)) } : {}),
+    });
+  }
+  return out;
 }
 
-/** PLANNED titles in Watcharr — the Watchlist rail of Discover. */
+const publicProgress = (progress) => ({ finished: progress.finished, last: progress.last, next: progress.next, complete: progress.complete, total: progress.total });
+
+/**
+ * The Watchlist rail of Discover: PLANNED titles, and shows that are WATCHING
+ * with the next episode to look for (first).
+ */
 export function plannedTitles() {
   if (!settings().enabled) return [];
-  return [...remote.entries.values()].filter((entry) => entry.status === 'PLANNED')
-    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
-    .map((entry) => ({
+  const rows = [];
+  for (const entry of remote.entries.values()) {
+    const watching = entry.type === 'series' && entry.status === 'WATCHING';
+    if (entry.status !== 'PLANNED' && !watching) continue;
+    const progress = entry.type === 'series' ? publicProgress(progressOf(entry, seasonsSeen.get(entry.tmdbId) || null)) : null;
+    if (watching && !progress?.next) continue; // every episode seen: nothing to look for
+    rows.push({
       tmdbId: entry.tmdbId, imdbId: entry.imdbId, title: entry.title, year: entry.year,
       type: entry.type, poster: entry.poster, overview: entry.overview, addedAt: entry.createdAt,
-    }));
+      status: entry.status, ...(progress ? { progress } : {}),
+    });
+  }
+  return rows.sort((a, b) => (a.status === 'WATCHING' ? 0 : 1) - (b.status === 'WATCHING' ? 0 : 1) || String(b.addedAt).localeCompare(String(a.addedAt)));
 }
 
 /** The Watcharr entry of a local title, or null. Matches by TMDB id only. */
@@ -292,12 +423,60 @@ export function remoteFor(subject = {}) {
   return remote.entries.get(remoteKey(subject.kind || subject.type, subject.tmdbId)) || null;
 }
 
-/** For the Playlist/History rows: `{ source:'watcharr', status, at }` or null. */
+/**
+ * For the Playlist/History rows: `{ source:'watcharr', status, at, scope }`
+ * or null. For an episode the episode's own status (scope 'episode'); the
+ * show's status rides along as `show`. Without an episode number, the show's.
+ */
 export async function externalStateFor(subject = {}) {
   if (!settings().enabled || !remote.entries.size) return null;
   const tmdbId = await resolveTmdbId(subject).catch(() => null);
   const entry = tmdbId ? remoteFor({ ...subject, tmdbId }) : null;
-  return entry ? { source: 'watcharr', status: entry.status, at: entry.updatedAt, watcharrId: entry.id } : null;
+  if (!entry) return null;
+  const se = history.kindOf(subject.kind) === 'series' ? history.episodeOf(subject) : null;
+  if (!se) return { source: 'watcharr', status: entry.status, at: entry.updatedAt, watcharrId: entry.id, scope: entry.type === 'series' ? 'show' : 'title' };
+  const episode = entry.episodes?.get(episodeKey(se.season, se.episode)) || null;
+  if (episodeFinished(entry, se.season, se.episode)) {
+    return { source: 'watcharr', status: 'FINISHED', at: episode?.updatedAt || entry.updatedAt, watcharrId: entry.id, scope: 'episode', show: entry.status, season: se.season, episode: se.episode };
+  }
+  if (episode) return { source: 'watcharr', status: episode.status, at: episode.updatedAt, watcharrId: entry.id, scope: 'episode', show: entry.status, season: se.season, episode: se.episode };
+  // The show is known, this episode is not: the show's status, said so.
+  return { source: 'watcharr', status: entry.status, at: entry.updatedAt, watcharrId: entry.id, scope: 'show', show: entry.status, season: se.season, episode: se.episode };
+}
+
+/** The episodes of a show that count as FINISHED in Watcharr: [{ season, episode }], seasons/whole show expanded with TMDB's counts. */
+export async function finishedEpisodes(tmdbId) {
+  const entry = tmdbId ? remote.entries.get(remoteKey('series', tmdbId)) : null;
+  if (!entry) return [];
+  const seasons = await showSeasons(tmdbId);
+  const out = new Map();
+  for (const [key, ep] of entry.episodes) if (ep.status === 'FINISHED') out.set(key, key);
+  for (const se of seasons || []) {
+    if (entry.status === 'FINISHED' || entry.seasons.get(se.season) === 'FINISHED') {
+      for (let e = 1; e <= se.episodeCount; e += 1) out.set(episodeKey(se.season, e), episodeKey(se.season, e));
+    }
+  }
+  return [...out.keys()].map((key) => { const m = /^s(\d+)e(\d+)$/.exec(key); return { season: Number(m[1]), episode: Number(m[2]) }; })
+    .sort((a, b) => a.season - b.season || a.episode - b.episode);
+}
+
+/** Where a show stands in Watcharr (for the UI): progressOf with the TMDB seasons, by tmdbId or title. */
+export async function seriesProgress(subject = {}) {
+  if (!settings().enabled) return null;
+  let tmdbId = await resolveTmdbId({ ...subject, kind: 'series' }).catch(() => null);
+  let entry = tmdbId ? remote.entries.get(remoteKey('series', tmdbId)) : null;
+  if (!entry && subject.title) {
+    // No TMDB key (or no hit): the show by title + year in what Watcharr sent.
+    const key = history.titleKey({ title: subject.title, kind: 'series' });
+    const year = Number(subject.year) || null;
+    const hits = [...remote.entries.values()].filter((candidate) => candidate.type === 'series'
+      && history.titleKey({ title: candidate.title, kind: 'series' }) === key
+      && (!year || !candidate.year || Math.abs(candidate.year - year) <= 1));
+    if (hits.length === 1) { entry = hits[0]; tmdbId = entry.tmdbId; }
+  }
+  if (!entry) return null;
+  const seasons = await showSeasons(tmdbId);
+  return { tmdbId, title: entry.title, status: entry.status, ...publicProgress(progressOf(entry, seasons)) };
 }
 
 export function status() {
@@ -322,6 +501,7 @@ export function status() {
     lastPreview,
     unmatched,
     duplicates,
+    watching: [...remote.entries.values()].filter((entry) => entry.type === 'series' && entry.status === 'WATCHING').length,
   };
 }
 
@@ -334,9 +514,22 @@ export function status() {
 async function localTitles() {
   const playlist = await import('../playlist/index.js');
   const rows = new Map();
+  // One row per title — for a series per *episode* ("The Wire" + s1e2); the
+  // show is what gets resolved against TMDB, the episode is what is synced.
+  const keyOf = (subject) => {
+    const se = history.kindOf(subject.kind) === 'series' ? history.episodeOf(subject) : null;
+    return `${history.titleKey(subject)}|${Number(subject.year) || ''}${se ? `|${episodeKey(se.season, se.episode)}` : ''}`;
+  };
   const put = (subject, extra) => {
-    const key = `${history.titleKey(subject)}|${Number(subject.year) || ''}`;
-    const current = rows.get(key) || { ...subject, streamIds: [] };
+    const key = keyOf(subject);
+    const kind = history.kindOf(subject.kind);
+    const se = kind === 'series' ? history.episodeOf(subject) : null;
+    const current = rows.get(key) || {
+      ...subject, kind, streamIds: [],
+      title: kind === 'series' ? history.showTitle(subject.title) : subject.title,
+      episodeTitle: subject.title,
+      season: se?.season || null, episode: se?.episode || null,
+    };
     if (subject.streamId && !current.streamIds.includes(subject.streamId)) current.streamIds.push(subject.streamId);
     rows.set(key, { ...current, ...extra, tmdbId: current.tmdbId || subject.tmdbId || null });
   };
@@ -346,69 +539,32 @@ async function localTitles() {
     put({
       streamId: stream.id, title: stream.title, year: stream.year, kind: history.kindOf(stream.kind),
       tmdbId: stream.tmdbId || meta.tmdbId || null, imdbId: stream.imdbId || meta.imdbId || null,
+      season: stream.season || stream.upstream?.season || null, episode: stream.episode || stream.upstream?.episode || null,
     }, { inPlaylist: true, enabled: entry.enabled, addedAt: entry.addedAt, watch: entry.watch });
   }
   for (const event of playlist.removalHistory()) {
-    const subject = { streamId: event.streamId, title: event.title, year: event.year, kind: event.kind, tmdbId: event.tmdbId, imdbId: event.imdbId };
-    if (rows.has(`${history.titleKey(subject)}|${Number(subject.year) || ''}`)) continue;
+    const subject = { streamId: event.streamId, title: event.title, year: event.year, kind: event.kind, tmdbId: event.tmdbId, imdbId: event.imdbId, season: event.season, episode: event.episode };
+    if (rows.has(keyOf(subject))) continue;
     put(subject, { inPlaylist: false, removed: true, watch: history.watchStateFor(subject) });
   }
   for (const play of history.listPlays()) {
-    const subject = { streamId: play.streamId, title: play.title, year: play.year, kind: play.kind, tmdbId: play.tmdbId, imdbId: play.imdbId };
-    if (rows.has(`${history.titleKey(subject)}|${Number(subject.year) || ''}`)) continue;
+    const subject = { streamId: play.streamId, title: play.title, year: play.year, kind: play.kind, tmdbId: play.tmdbId, imdbId: play.imdbId, season: play.season, episode: play.episode };
+    if (rows.has(keyOf(subject))) continue;
     put(subject, { inPlaylist: false, watch: history.watchStateFor(subject) });
   }
   return [...rows.values()];
 }
 
 /**
- * One full round trip. Never throws: the outcome is in `lastSync` and the log.
- * Concurrent calls share the running sync.
- */
-/**
  * Run (or, with `dryRun`, only plan) one two-way pass. One at a time: a
  * second caller gets the running pass. The summary lists every action as
- * `{ kind, title, year, type, tmdbId, via?, what?, why? }` — the preview the
- * Settings card shows before "apply".
+ * `{ kind, title, year, type, tmdbId, season?, episode?, via?, what?, why? }`
+ * — the preview the Settings card shows before "apply".
  */
 export function syncNow({ reason = 'manual', dryRun = false } = {}) {
   if (syncing) return syncing;
   syncing = runSync(reason, { dryRun }).finally(() => { syncing = null; });
   return syncing;
-}
-
-/**
- * Local titles grouped by what they are in Watcharr: two playlist streams of
- * one film (two sources, two qualities) are one title there, so they are
- * merged before anything is pushed — one add, one FINISHED, one removal rule.
- */
-async function groupedTitles() {
-  const groups = new Map();
-  const missing = [];
-  const seenTwice = [];
-  for (const title of await localTitles()) {
-    const tmdbId = await resolveTmdbId(title);
-    if (!tmdbId) {
-      if (title.inPlaylist || title.watch?.seen) missing.push({ title: title.title, year: title.year, kind: title.kind, streamId: title.streamIds[0] || null });
-      continue;
-    }
-    const key = remoteKey(title.kind, tmdbId);
-    const current = groups.get(key);
-    if (!current) { groups.set(key, { ...title, tmdbId, key, members: [title] }); continue; }
-    // Merge: in the playlist if any copy is, the furthest play wins, every stream id kept.
-    const merged = {
-      ...current,
-      members: [...current.members, title],
-      streamIds: [...new Set([...current.streamIds, ...title.streamIds])],
-      inPlaylist: current.inPlaylist || title.inPlaylist,
-      enabled: current.enabled || title.enabled,
-      imdbId: current.imdbId || title.imdbId || null,
-      watch: pickWatch(current.watch, title.watch),
-    };
-    groups.set(key, merged);
-    if (current.inPlaylist && title.inPlaylist) seenTwice.push(merged);
-  }
-  return { titles: [...groups.values()], missing, seenTwice };
 }
 
 const pickWatch = (a, b) => {
@@ -418,12 +574,74 @@ const pickWatch = (a, b) => {
   return (Number(a.percent) || 0) >= (Number(b.percent) || 0) ? a : b;
 };
 
+/** Merge two local rows that turned out to be the same title (or episode). */
+function mergeUnits(current, title) {
+  return {
+    ...current,
+    members: [...(current.members || [current]), title],
+    streamIds: [...new Set([...current.streamIds, ...title.streamIds])],
+    inPlaylist: current.inPlaylist || title.inPlaylist,
+    enabled: current.enabled || title.enabled,
+    imdbId: current.imdbId || title.imdbId || null,
+    watch: pickWatch(current.watch, title.watch),
+  };
+}
+
+/**
+ * Local titles grouped by what they are in Watcharr: two playlist streams of
+ * one film (two sources, two qualities) are one title there, so they are
+ * merged before anything is pushed — one add, one FINISHED, one removal rule.
+ * A series becomes one *show* group with its episodes as units (plus the
+ * streams that carry no episode number at all).
+ */
+async function groupedTitles() {
+  const movies = new Map();
+  const shows = new Map(); // "series:<tmdbId>" → { title, year, tmdbId, key, episodes: Map("s1e2" → unit), loose: [unit] }
+  const missing = [];
+  const seenTwice = [];
+  for (const title of await localTitles()) {
+    const tmdbId = await resolveTmdbId(title);
+    if (!tmdbId) {
+      if (title.inPlaylist || title.watch?.seen) missing.push({ title: title.episodeTitle || title.title, year: title.year, kind: title.kind, streamId: title.streamIds[0] || null });
+      continue;
+    }
+    const key = remoteKey(title.kind, tmdbId);
+    if (title.kind === 'series') {
+      const show = shows.get(key) || { key, title: title.title, year: title.year, tmdbId, kind: 'series', imdbId: title.imdbId || null, episodes: new Map(), loose: [], streamIds: [] };
+      show.streamIds = [...new Set([...show.streamIds, ...title.streamIds])];
+      show.imdbId = show.imdbId || title.imdbId || null;
+      if (title.season && title.episode) {
+        const epKey = episodeKey(title.season, title.episode);
+        const current = show.episodes.get(epKey);
+        const unit = current ? mergeUnits(current, title) : { ...title, tmdbId, key: `${key}:${epKey}`, members: [title] };
+        show.episodes.set(epKey, unit);
+        if (current?.inPlaylist && title.inPlaylist) seenTwice.push(unit);
+      } else {
+        show.loose.push({ ...title, tmdbId, key });
+      }
+      shows.set(key, show);
+      continue;
+    }
+    const current = movies.get(key);
+    if (!current) { movies.set(key, { ...title, tmdbId, key, members: [title] }); continue; }
+    const merged = mergeUnits(current, title);
+    movies.set(key, merged);
+    if (current.inPlaylist && title.inPlaylist) seenTwice.push(merged);
+  }
+  return { movies: [...movies.values()], shows: [...shows.values()], missing, seenTwice };
+}
+
 async function runSync(reason, { dryRun = false } = {}) {
   const cfg = settings();
   const started = Date.now();
-  const summary = { at: new Date(started).toISOString(), reason, dryRun, ok: false, pulled: 0, pushedFinished: 0, pushedPlanned: 0, applied: 0, unmatched: 0, skipped: 0, duplicates: 0, error: null, actions: [] };
+  const summary = { at: new Date(started).toISOString(), reason, dryRun, ok: false, pulled: 0, pushedFinished: 0, pushedPlanned: 0, pushedEpisodes: 0, applied: 0, unmatched: 0, skipped: 0, duplicates: 0, error: null, actions: [] };
   const note = (kind, title, extra = {}) => {
-    if (summary.actions.length < 500) summary.actions.push({ kind, title: title.title, year: title.year || null, type: title.kind, tmdbId: title.tmdbId || null, streamIds: title.streamIds || [], ...extra });
+    if (summary.actions.length < 500) {
+      summary.actions.push({
+        kind, title: title.title, year: title.year || null, type: title.kind, tmdbId: title.tmdbId || null, streamIds: title.streamIds || [],
+        ...(title.season && title.episode ? { season: title.season, episode: title.episode } : {}), ...extra,
+      });
+    }
   };
   const finish = () => { if (dryRun) lastPreview = summary; else lastSync = summary; return summary; };
   if (!cfg.enabled && !dryRun) { summary.error = 'Watcharr sync is disabled'; return finish(); }
@@ -436,31 +654,44 @@ async function runSync(reason, { dryRun = false } = {}) {
     summary.pulled = list.length;
 
     const state = persistedState();
-    const { titles, missing, seenTwice } = await groupedTitles();
+    const { movies, shows, missing, seenTwice } = await groupedTitles();
     let stateDirty = false;
-    for (const twice of seenTwice) note('duplicate', twice, { why: `${twice.streamIds.length} playlist items are the same title — Watcharr gets it once` });
+    const now = () => new Date().toISOString();
+    const markPushed = (key, status) => { if (!dryRun) { state.pushed[key] = { status, at: now() }; stateDirty = true; } };
+    const markApplied = (key) => { if (!dryRun) { state.applied.push(key); stateDirty = true; } };
+    for (const twice of seenTwice) note('duplicate', twice, { why: `${twice.streamIds.length} playlist items are the same ${twice.season ? 'episode' : 'title'} — Watcharr gets it once` });
 
-    for (const title of titles) {
+    // Keep the snapshot in step with what was just sent, so the rows show it
+    // right away and the rest of this pass sees it.
+    const remember = (key, created, title, status, when) => {
+      const normalised = normaliseRemote(created) || {
+        id: created?.id || null, tmdbId: title.tmdbId, imdbId: title.imdbId || null, type: title.kind, status,
+        title: title.title, year: title.year, poster: null, overview: '', createdAt: when, updatedAt: when, episodes: new Map(), seasons: new Map(),
+      };
+      const entry = { ...normalised, status };
+      remote.entries.set(key, entry);
+      return entry;
+    };
+    const applyToPlaylist = async (unit) => {
+      const playlist = await import('../playlist/index.js');
+      for (const streamId of unit.streamIds) {
+        if (cfg.onFinished === 'remove') await playlist.removeItem(streamId, { reason: 'watched' });
+        else if (unit.enabled !== false) await playlist.updateItem(streamId, { enabled: false });
+      }
+    };
+
+    // ---- movies
+    for (const title of movies) {
       const { tmdbId, key } = title;
       const entry = remote.entries.get(key);
       const pushed = state.pushed[key] || null;
 
-      // Keep the snapshot in step with what was just sent, so the rows show
-      // it right away and the rest of this pass sees it.
-      const remember = (created, status, when) => {
-        const normalised = normaliseRemote(created) || {
-          id: created?.id || null, tmdbId, imdbId: title.imdbId || null, type: title.kind, status,
-          title: title.title, year: title.year, poster: null, overview: '', createdAt: when, updatedAt: when,
-        };
-        remote.entries.set(key, { ...normalised, status });
-      };
-
       // 2. vu-movie → Watcharr: FINISHED.
       if (cfg.pushFinished && title.watch?.seen && pushed?.status !== 'FINISHED') {
-        const watchedDate = title.watch.lastPlayedAt || new Date().toISOString();
+        const watchedDate = title.watch.lastPlayedAt || now();
         if (!entry) {
           note('push-finished', title, { via: 'add', watchedDate });
-          if (!dryRun) remember(await api.addWatched({ tmdbId, type: title.kind, status: 'FINISHED', watchedDate }), 'FINISHED', watchedDate);
+          if (!dryRun) remember(key, await api.addWatched({ tmdbId, type: title.kind, status: 'FINISHED', watchedDate }), title, 'FINISHED', watchedDate);
           summary.pushedFinished += 1;
         } else if (entry.status !== 'FINISHED') {
           // A human set DROPPED/HOLD *after* the last play: their call stands.
@@ -472,23 +703,19 @@ async function runSync(reason, { dryRun = false } = {}) {
             if (!dryRun) {
               await api.updateWatched(entry.id, { status: 'FINISHED' });
               entry.status = 'FINISHED';
-              entry.updatedAt = new Date().toISOString();
+              entry.updatedAt = now();
             }
             summary.pushedFinished += 1;
           }
         }
-        if (!dryRun) { state.pushed[key] = { status: 'FINISHED', at: new Date().toISOString() }; stateDirty = true; }
+        markPushed(key, 'FINISHED');
       }
 
       // 3. vu-movie → Watcharr: PLANNED for playlist items Watcharr does not know.
       if (cfg.pushPlanned && title.inPlaylist && !entry && !pushed && !title.watch?.seen) {
-        const now = new Date().toISOString();
         note('push-planned', title, { via: 'add' });
-        if (!dryRun) {
-          remember(await api.addWatched({ tmdbId, type: title.kind, status: 'PLANNED' }), 'PLANNED', now);
-          state.pushed[key] = { status: 'PLANNED', at: now };
-          stateDirty = true;
-        }
+        if (!dryRun) remember(key, await api.addWatched({ tmdbId, type: title.kind, status: 'PLANNED' }), title, 'PLANNED', now());
+        markPushed(key, 'PLANNED');
         summary.pushedPlanned += 1;
       }
 
@@ -496,26 +723,138 @@ async function runSync(reason, { dryRun = false } = {}) {
       //    one vu-movie itself just reported, so a film watched on the box
       //    leaves the list in the same pass.
       const nowRemote = remote.entries.get(key);
-      const willBeFinished = nowRemote?.status === 'FINISHED' || (dryRun && summary.actions.some((a) => a.kind === 'push-finished' && a.tmdbId === tmdbId && a.type === title.kind));
+      const willBeFinished = nowRemote?.status === 'FINISHED' || (dryRun && summary.actions.some((a) => a.kind === 'push-finished' && a.tmdbId === tmdbId && a.type === 'movie'));
       if (cfg.onFinished !== 'none' && title.inPlaylist && willBeFinished && !state.applied.includes(key)) {
         note('apply', title, { what: cfg.onFinished });
         if (!dryRun) {
-          const playlist = await import('../playlist/index.js');
-          for (const streamId of title.streamIds) {
-            if (cfg.onFinished === 'remove') await playlist.removeItem(streamId, { reason: 'watched' });
-            else if (title.enabled !== false) await playlist.updateItem(streamId, { enabled: false });
-          }
+          await applyToPlaylist(title);
           log.info('watcharr', `"${title.title}" is FINISHED in Watcharr — playlist item ${cfg.onFinished === 'remove' ? 'removed' : 'disabled'}`);
-          state.applied.push(key);
-          stateDirty = true;
         }
+        markApplied(key);
         summary.applied += 1;
       }
     }
 
+    // ---- series: per episode under the show's entry
+    seasonsSeen = new Map();
+    for (const show of shows) {
+      const { tmdbId, key } = show;
+      let entry = remote.entries.get(key) || null;
+      const units = [...show.episodes.values()].sort((a, b) => a.season - b.season || a.episode - b.episode);
+      const seenUnits = units.filter((unit) => unit.watch?.seen);
+      const inPlaylist = units.some((unit) => unit.inPlaylist) || show.loose.some((unit) => unit.inPlaylist);
+      const finishedHere = new Set(); // episodes FINISHED after this pass (for "whole show done" and the pull)
+      let addNoted = false; // dry run: "add the show" is said once, not per episode
+
+      // 2. vu-movie → Watcharr: each seen episode FINISHED.
+      if (cfg.pushFinished) {
+        for (const unit of seenUnits) {
+          const epKey = episodeKey(unit.season, unit.episode);
+          const pushed = state.pushed[unit.key];
+          if (pushed?.status === 'FINISHED') { finishedHere.add(epKey); continue; }
+          if (entry && ['DROPPED', 'HOLD'].includes(entry.status) && entry.updatedAt && String(entry.updatedAt) > String(unit.watch.lastPlayedAt || '')) {
+            summary.skipped += 1;
+            note('skip', unit, { why: `show is ${entry.status} in Watcharr after the last play here` });
+            continue;
+          }
+          if (!entry) {
+            if (!addNoted) note('push-show', show, { via: 'add', status: 'WATCHING' });
+            addNoted = true;
+            if (!dryRun) entry = remember(key, await api.addWatched({ tmdbId, type: 'series', status: 'WATCHING' }), show, 'WATCHING', now());
+          }
+          if (entry && episodeFinished(entry, unit.season, unit.episode)) {
+            finishedHere.add(epKey);
+            markPushed(unit.key, 'FINISHED');
+            continue;
+          }
+          note('push-episode', unit, { via: 'episode', watchedDate: unit.watch.lastPlayedAt || null });
+          if (!dryRun && entry) {
+            const answer = await api.setEpisode(entry.id, { season: unit.season, episode: unit.episode, status: 'FINISHED' });
+            entry.episodes.set(epKey, { id: answer?.watchedEpisode?.id || null, status: 'FINISHED', updatedAt: now() });
+            const newShowStatus = answer?.statusChangedHookResponse?.newShowStatus;
+            if (newShowStatus && STATUSES.includes(newShowStatus)) entry.status = newShowStatus;
+            else if (entry.status === 'PLANNED') { await api.updateWatched(entry.id, { status: 'WATCHING' }); entry.status = 'WATCHING'; }
+          }
+          finishedHere.add(epKey);
+          markPushed(unit.key, 'FINISHED');
+          summary.pushedEpisodes += 1;
+        }
+        // A seen series stream without an episode number: the show is at
+        // least being watched — say so, but no episode can be ticked.
+        const looseSeen = show.loose.filter((unit) => unit.watch?.seen);
+        if (looseSeen.length && (!entry || entry.status === 'PLANNED') && !state.pushed[`${key}:loose`]) {
+          if (!addNoted) note('push-show', show, { via: entry ? 'update' : 'add', status: 'WATCHING', why: `${looseSeen.length} seen stream(s) without an episode number` });
+          if (!dryRun) {
+            if (!entry) entry = remember(key, await api.addWatched({ tmdbId, type: 'series', status: 'WATCHING' }), show, 'WATCHING', now());
+            else { await api.updateWatched(entry.id, { status: 'WATCHING' }); entry.status = 'WATCHING'; }
+          }
+          markPushed(`${key}:loose`, 'WATCHING');
+        }
+      }
+
+      // 2b. The whole show: every episode TMDB lists is FINISHED → the show is.
+      const seasons = await showSeasons(tmdbId);
+      if (seasons) seasonsSeen.set(tmdbId, seasons);
+      if (cfg.pushFinished && entry && entry.status !== 'FINISHED' && seasons && (finishedHere.size || entry.status === 'WATCHING')) {
+        const projected = dryRun ? { ...entry, episodes: new Map([...entry.episodes, ...[...finishedHere].map((epKey) => [epKey, { status: 'FINISHED' }])]) } : entry;
+        const progress = progressOf(projected, seasons);
+        if (progress.complete && !state.pushed[`${key}:complete`]) {
+          note('push-show', show, { via: 'update', status: 'FINISHED', why: `all ${progress.total} episodes finished` });
+          if (!dryRun) { await api.updateWatched(entry.id, { status: 'FINISHED' }); entry.status = 'FINISHED'; entry.updatedAt = now(); }
+          markPushed(`${key}:complete`, 'FINISHED');
+          summary.pushedFinished += 1;
+        }
+      }
+
+      // 3. vu-movie → Watcharr: PLANNED for a show in the playlist Watcharr does not know.
+      if (cfg.pushPlanned && inPlaylist && !entry && !state.pushed[key] && !seenUnits.length) {
+        note('push-planned', show, { via: 'add' });
+        if (!dryRun) entry = remember(key, await api.addWatched({ tmdbId, type: 'series', status: 'PLANNED' }), show, 'PLANNED', now());
+        markPushed(key, 'PLANNED');
+        summary.pushedPlanned += 1;
+      }
+
+      // 4. Watcharr → vu-movie: an episode FINISHED there (on its own, through
+      //    its season, or because the whole show is FINISHED/DROPPED) that is
+      //    still in the playlist.
+      // (In a preview the entry may not exist yet: the episodes pushed above count.)
+      if (cfg.onFinished !== 'none' && (entry || finishedHere.size)) {
+        for (const unit of units) {
+          if (!unit.inPlaylist || state.applied.includes(unit.key)) continue;
+          const epKey = episodeKey(unit.season, unit.episode);
+          const done = finishedHere.has(epKey) || (entry && (episodeFinished(entry, unit.season, unit.episode) || entry.status === 'DROPPED'));
+          if (!done) continue;
+          note('apply', unit, { what: cfg.onFinished });
+          if (!dryRun) {
+            await applyToPlaylist(unit);
+            log.info('watcharr', `"${show.title} ${history.episodeLabel(unit.season, unit.episode)}" is FINISHED in Watcharr — playlist item ${cfg.onFinished === 'remove' ? 'removed' : 'disabled'}`);
+          }
+          markApplied(unit.key);
+          summary.applied += 1;
+        }
+        // Streams without an episode number follow the show as a whole.
+        if (entry && SEEN_STATUSES.includes(entry.status)) {
+          for (const unit of show.loose) {
+            if (!unit.inPlaylist || state.applied.includes(`${key}:${unit.streamIds[0]}`)) continue;
+            note('apply', { ...unit, title: unit.episodeTitle || unit.title }, { what: cfg.onFinished, why: `show is ${entry.status} in Watcharr` });
+            if (!dryRun) await applyToPlaylist(unit);
+            markApplied(`${key}:${unit.streamIds[0]}`);
+            summary.applied += 1;
+          }
+        }
+      }
+    }
+    // Seasons of shows Watcharr knows but the playlist does not: needed for
+    // "next episode" on the watchlist. Only shows being watched, cached a day.
+    for (const entry of remote.entries.values()) {
+      if (entry.type !== 'series' || entry.status !== 'WATCHING' || seasonsSeen.has(entry.tmdbId)) continue;
+      const seasons = await showSeasons(entry.tmdbId);
+      if (seasons) seasonsSeen.set(entry.tmdbId, seasons);
+    }
+
     if (stateDirty) saveState(state);
     unmatched = missing;
-    duplicates = seenTwice.map((twice) => ({ title: twice.title, year: twice.year, kind: twice.kind, tmdbId: twice.tmdbId, streamIds: twice.streamIds }));
+    duplicates = seenTwice.map((twice) => ({ title: twice.episodeTitle || twice.title, year: twice.year, kind: twice.kind, tmdbId: twice.tmdbId, streamIds: twice.streamIds }));
     summary.unmatched = missing.length;
     summary.duplicates = duplicates.length;
     for (const miss of missing) note('unmatched', miss, { why: 'no TMDB id — not synced' });
@@ -528,7 +867,7 @@ async function runSync(reason, { dryRun = false } = {}) {
   finish();
   if (summary.ok && !dryRun) {
     log.info('watcharr', `sync done (${reason})`, {
-      pulled: summary.pulled, pushedFinished: summary.pushedFinished, pushedPlanned: summary.pushedPlanned,
+      pulled: summary.pulled, pushedFinished: summary.pushedFinished, pushedEpisodes: summary.pushedEpisodes, pushedPlanned: summary.pushedPlanned,
       applied: summary.applied, unmatched: summary.unmatched, skipped: summary.skipped, ms: summary.durationMs,
     });
   }

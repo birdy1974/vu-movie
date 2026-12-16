@@ -747,10 +747,30 @@ router.get('/find/series', wrap(async (req, res) => {
       signal: request.signal,
     });
     if (request.signal.aborted) return;
-    res.json({ ok: true, ...outcome });
+    // What Watcharr says about the show: which episodes are FINISHED there and
+    // the next one to look for — the picker pre-selects from there.
+    let progress = null;
+    try {
+      progress = await watcharr.seriesProgress({
+        title: req.query.title ? String(req.query.title) : '', year: req.query.year ? Number(req.query.year) : null,
+        tmdbId: outcome.tmdbId || (req.query.tmdbId ? String(req.query.tmdbId) : null),
+      });
+    } catch { progress = null; }
+    const seen = progress ? await watcharr.finishedEpisodes(progress.tmdbId) : [];
+    res.json({ ok: true, ...outcome, ...(progress ? { watcharr: { ...progress, seen } } : {}) });
   } finally {
     request.dispose();
   }
+}));
+
+/** Where a show stands in Watcharr (status, finished count, next episode), by tmdbId or title + year. */
+router.get('/watcharr/series', wrap(async (req, res) => {
+  const progress = await watcharr.seriesProgress({
+    title: req.query.title ? String(req.query.title) : '', year: req.query.year ? Number(req.query.year) : null,
+    tmdbId: req.query.tmdbId ? String(req.query.tmdbId) : null,
+  });
+  if (!progress) return res.json({ ok: true, known: false });
+  res.json({ ok: true, known: true, ...progress, seen: await watcharr.finishedEpisodes(progress.tmdbId) });
 }));
 
 router.post('/find/resolve', wrap(async (req, res) => {

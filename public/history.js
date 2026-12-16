@@ -57,7 +57,10 @@ const VMHistory = (() => {
     const word = { finished: 'seen', planned: 'planned', watching: 'watching', dropped: 'dropped', hold: 'on hold' }[status] || status;
     const cls = status === 'finished' ? 'ok' : status === 'planned' ? 'info' : status === 'dropped' ? 'warn' : '';
     const when = external.at ? ` ${day(external.at)}` : '';
-    return `<span title="status in Watcharr: ${escapeHtml(external.status)}${when}">${tag(`${word} (Watcharr)`, cls)}</span>`;
+    const code = (ep) => `S${String(ep.season).padStart(2, '0')}E${String(ep.episode || 0).padStart(2, '0')}`;
+    const scope = external.scope === 'episode' && external.season ? ` ${code(external)}` : external.scope === 'show' ? ' show' : '';
+    const next = external.progress?.next ? tag(`next ${code(external.progress.next)}${external.progress.next.guessed ? '?' : ''}`, 'info') : '';
+    return `<span title="status in Watcharr${scope}: ${escapeHtml(external.status)}${when}">${tag(`${word}${scope} (Watcharr)`, cls)}</span>${next}`;
   }
 
   function stateMarkup(row) {
@@ -67,7 +70,7 @@ const VMHistory = (() => {
       const why = reasonText[row.removal?.reason] || row.removal?.reason || 'removed';
       return `${tag(`${why} ${day(row.removal?.removedAt)}`.trim(), 'warn')}${row.removal?.forgotten ? tag('shown in search') : tag('hidden from search', 'warn')}${external}`;
     }
-    if (row.state === 'watcharr') return `${external}${['FINISHED', 'DROPPED'].includes(row.external?.status) ? tag('hidden from search', 'warn') : ''}`;
+    if (row.state === 'watcharr') return `${external}${['FINISHED', 'DROPPED'].includes(row.external?.status) && row.kind !== 'series' ? tag('hidden from search', 'warn') : ''}`;
     return tag('not in playlist') + external;
   }
 
@@ -123,7 +126,7 @@ const VMHistory = (() => {
         `${counts.seen ?? 0} seen`,
         `${counts.played ?? 0} played but not finished`,
         `${counts.removed ?? 0} removed${counts.hidden ? ` (${counts.hidden} hidden from search)` : ''}`,
-        data.watcharr ? `${counts.watcharr ?? 0} seen in Watcharr` : '',
+        data.watcharr ? `${counts.watcharr ?? 0} known to Watcharr` : '',
       ].filter(Boolean);
       summary.textContent = `${parts.join(' · ')} · seen = play head reached ${data.watchedPercent || 75}% of the length on the relay`;
     }
@@ -224,7 +227,7 @@ const VMHistory = (() => {
       try {
         const data = await api('/api/watcharr/sync', { method: 'POST', body: {}, silent: true });
         const s = data.summary || {};
-        toast(`Watcharr synced: ${s.pulled} pulled, ${s.pushedFinished} finished + ${s.pushedPlanned} planned pushed${s.applied ? `, ${s.applied} playlist item(s) updated` : ''}`, 'ok', 8000);
+        toast(`Watcharr synced: ${s.pulled} pulled, ${s.pushedFinished} finished${s.pushedEpisodes ? ` (+${s.pushedEpisodes} episodes)` : ''} + ${s.pushedPlanned} planned pushed${s.applied ? `, ${s.applied} playlist item(s) updated` : ''}`, 'ok', 8000);
         await refresh();
       } catch (error) {
         toast(`Watcharr sync failed: ${error?.data?.summary?.error || error.message}`, 'err', 10000);

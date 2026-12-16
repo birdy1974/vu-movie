@@ -511,7 +511,7 @@ function discoveryCardMarkup(item, list) {
   const rating = Number(item.rating) > 0 ? `★ ${Number(item.rating).toFixed(1)}` : '';
   const reason = list === 'for-you' && Number(item.matches) > 0
     ? `Matches ${item.matches} added title${item.matches === 1 ? '' : 's'}`
-    : '';
+    : list === 'watchlist' && kind === 'series' ? seriesProgressText(item) : '';
   const overview = String(item.overview || '').trim();
   const known = knownTagMarkup(item.known);
   return `<button type="button" class="discovery-card${item.known ? ' known' : ''}" data-discovery-pick data-title="${escapeHtml(title)}"
@@ -533,13 +533,38 @@ function discoveryCardMarkup(item, list) {
  */
 function knownTagMarkup(known) {
   if (!known?.state) return '';
-  if (known.state === 'in-playlist') return tag('in playlist', 'info');
+  const ep = known.season ? ` ${episodeCode(known.season, known.episode)}` : '';
+  if (known.state === 'in-playlist') return tag(`in playlist${ep}`, 'info');
+  const where = known.source === 'watcharr' ? 'Watcharr' : known.source || 'elsewhere';
   if (known.state === 'seen-elsewhere') {
     const word = String(known.status || '').toUpperCase() === 'DROPPED' ? 'dropped' : 'seen';
-    return tag(`${word} (${known.source === 'watcharr' ? 'Watcharr' : known.source || 'elsewhere'})`, 'ok');
+    return tag(`${word} (${where})`, 'ok');
+  }
+  if (known.state === 'tracked-elsewhere') {
+    // A show being watched there: say where to continue.
+    const next = known.progress?.next;
+    const label = next ? `next ${episodeCode(next.season, next.episode)}${next.guessed ? '?' : ''}` : String(known.status || 'tracked').toLowerCase();
+    return tag(`${label} (${where})`, 'info');
   }
   const when = known.removedAt ? ` ${String(known.removedAt).slice(0, 10)}` : '';
-  return tag(`removed${when}`, 'warn');
+  return tag(`removed${ep}${when}`, 'warn');
+}
+
+/** "S01E04" — the usual episode code; "S01" when only the season is known. */
+function episodeCode(season, episode) {
+  const s = `S${String(Number(season) || 0).padStart(2, '0')}`;
+  return episode ? `${s}E${String(Number(episode)).padStart(2, '0')}` : s;
+}
+
+/** "WATCHING in Watcharr · 12 of 60 seen · next S02E01" for a show on the watchlist. */
+function seriesProgressText(item) {
+  const progress = item.progress || {};
+  const status = String(item.status || 'PLANNED').toUpperCase();
+  const parts = [`${status === 'WATCHING' ? 'Watching' : status === 'HOLD' ? 'On hold' : 'Planned'} in Watcharr`];
+  if (Number(progress.finished) > 0) parts.push(`${progress.finished}${progress.total ? ` of ${progress.total}` : ''} episode${progress.finished === 1 ? '' : 's'} seen`);
+  if (progress.next) parts.push(`next ${episodeCode(progress.next.season, progress.next.episode)}${progress.next.guessed ? ' (guessed)' : ''}`);
+  else if (progress.complete) parts.push('all episodes seen');
+  return parts.join(' · ');
 }
 
 /** "3 hidden (already in playlist or removed)" from a search/Discover answer. */
@@ -558,7 +583,7 @@ function hiddenKnownText(hidden) {
 
 function openDiscoveryModal(target = 'find', initialList = 'trending') {
   const watcharrOn = Boolean(state.watcharr?.enabled);
-  const bodyMarkup = `<p class="meta discovery-intro">Choose a title to run it through the existing source search. “For you” uses the complete playlist-addition history, including removed or deleted items — never playback history.${watcharrOn ? ' “Watcharr watchlist” is what is PLANNED in your Watcharr.' : ''}</p>
+  const bodyMarkup = `<p class="meta discovery-intro">Choose a title to run it through the existing source search. “For you” uses the complete playlist-addition history, including removed or deleted items — never playback history.${watcharrOn ? ' “Watcharr watchlist” is what is PLANNED in your Watcharr, plus the shows you are watching there with the next episode to find.' : ''}</p>
     <div class="tabs discovery-tabs" role="tablist" aria-label="Title lists">
       <button type="button" data-discovery-list="trending" aria-pressed="false">Trending now</button>
       <button type="button" data-discovery-list="top10" aria-pressed="false">Top 10</button>
@@ -645,7 +670,8 @@ function mountDiscoveryModal(body, target, initialList = 'trending') {
         }
       } else if (summary && list === 'watchlist') {
         const inPlaylist = items.filter((item) => item.known?.state === 'in-playlist').length;
-        summary.textContent = `PLANNED in Watcharr · ${items.length} title${items.length === 1 ? '' : 's'}${inPlaylist ? ` (${inPlaylist} already in the playlist)` : ''}${data.fetchedAt ? ` · synced ${String(data.fetchedAt).slice(0, 16).replace('T', ' ')}` : ''}`;
+        const watching = items.filter((item) => String(item.status || '').toUpperCase() === 'WATCHING').length;
+        summary.textContent = `Watcharr watchlist · ${items.length} title${items.length === 1 ? '' : 's'}${watching ? ` (${watching} show${watching === 1 ? '' : 's'} being watched — next episode shown` : ''}${inPlaylist ? `${watching ? ', ' : ' ('}${inPlaylist} already in the playlist` : ''}${watching || inPlaylist ? ')' : ''}${data.fetchedAt ? ` · synced ${String(data.fetchedAt).slice(0, 16).replace('T', ' ')}` : ''}`;
       } else if (summary) {
         summary.textContent = list === 'trending'
           ? `TMDB trending ${window === 'day' ? 'today' : 'this week'} · ${items.length} titles`
@@ -655,7 +681,7 @@ function mountDiscoveryModal(body, target, initialList = 'trending') {
       if (results) {
         results.innerHTML = items.length
           ? items.map((item) => discoveryCardMarkup(item, list)).filter(Boolean).join('')
-          : `<div class="meta">${list === 'for-you' && Number(data.historyCount) === 0 ? 'Your playlist-addition history is empty for this filter.' : list === 'watchlist' ? 'Nothing is PLANNED in Watcharr for this filter.' : 'No titles in this list right now.'}</div>`;
+          : `<div class="meta">${list === 'for-you' && Number(data.historyCount) === 0 ? 'Your playlist-addition history is empty for this filter.' : list === 'watchlist' ? 'Nothing is PLANNED or being watched in Watcharr for this filter.' : 'No titles in this list right now.'}</div>`;
       }
     } catch (error) {
       if (error?.name === 'AbortError' || current !== sequence) return;
@@ -1899,6 +1925,7 @@ function newSeriesState(selection) {
     seasons: [],
     subjectId: selection.movieboxSubjectId || null,
     tmdbId: null,
+    watcharr: null,
     errors: [],
     collapsed: new Set(),
     episodes: new Map(),
@@ -2009,28 +2036,40 @@ async function loadSeriesSeasons() {
     series.subjectId = data.subjectId || series.subjectId;
     series.tmdbId = data.tmdbId || null;
     series.errors = Array.isArray(data.errors) ? data.errors : [];
+    // What Watcharr knows about the show: seen episodes and the next one.
+    series.watcharr = data.watcharr && typeof data.watcharr === 'object' ? data.watcharr : null;
+    const seen = new Set((series.watcharr?.seen || []).map((ep) => seriesKey(ep.season, ep.episode)));
     if (!series.seasons.length) {
       renderSeriesManual();
       return;
     }
     // Default: first season, all episodes selected — the first episode group
-    // auto-loads so the Formats area is not empty.
-    const firstSeason = series.seasons[0];
+    // auto-loads so the Formats area is not empty. With Watcharr progress:
+    // the next episode's season from that episode on, seen ones left out.
+    const next = series.watcharr?.next && series.seasons.some((entry) => entry.season === series.watcharr.next.season) ? series.watcharr.next : null;
+    const firstSeason = next ? series.seasons.find((entry) => entry.season === next.season) : series.seasons[0];
+    const firstEpisode = next ? next.episode : (firstSeason.episodes?.[0]?.episode ?? 1);
     for (const entry of series.seasons) {
       for (const ep of entry.episodes || []) {
-        series.episodes.set(seriesKey(entry.season, ep.episode), {
+        const key = seriesKey(entry.season, ep.episode);
+        series.episodes.set(key, {
           season: entry.season,
           episode: ep.episode,
           name: ep.name || '',
           airDate: ep.airDate || null,
-          selected: entry.season === firstSeason.season,
+          seen: seen.has(key),
+          selected: entry.season === firstSeason.season && ep.episode >= firstEpisode && !seen.has(key),
           status: 'idle',
           candidates: [],
           error: null,
           controller: null,
-          open: entry.season === firstSeason.season && ep.episode === (entry.episodes[0]?.episode ?? 1),
+          open: entry.season === firstSeason.season && ep.episode === firstEpisode,
         });
       }
+    }
+    if (next) {
+      // Earlier seasons are done: fold them so the picker opens where you are.
+      for (const entry of series.seasons) if (entry.season < next.season) series.collapsed.add(entry.season);
     }
     renderSeriesPicker();
     renderSeriesCandidates();
@@ -2122,8 +2161,12 @@ function renderSeriesPicker() {
   const sourceLabel = {
     moviebox: 'MovieBox', tmdb: 'TMDB', manual: 'manual', loading: '…', none: 'manual entry',
   }[series.source] || series.source;
+  const progress = series.watcharr;
+  const progressNote = progress
+    ? ` · Watcharr: ${String(progress.status || '').toLowerCase()}${Number(progress.finished) > 0 ? `, ${progress.finished} seen` : ''}${progress.next ? `, next ${seriesLabel(progress.next.season, progress.next.episode)}${progress.next.guessed ? '?' : ''}` : progress.complete ? ', all seen' : ''}`
+    : '';
   $('#sel-series-source').textContent = series.seasons.length
-    ? `${sourceLabel} · ${series.seasons.length} season(s)`
+    ? `${sourceLabel} · ${series.seasons.length} season(s)${progressNote}`
     : sourceLabel;
   $('#sel-series-manual')?.classList.toggle('hide', series.source !== 'none' && series.source !== 'manual');
   host.innerHTML = series.seasons.map((entry) => seasonCardMarkup(series, entry)).join('') || '<div class="meta">No seasons listed.</div>';
@@ -2149,7 +2192,7 @@ function seasonCardMarkup(series, entry) {
       <button type="button" class="foldbtn" data-season-toggle="${entry.season}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? 'show' : 'hide'} episodes">${collapsed ? '▸' : '▾'}</button>
     </div>
     <div class="episode-pills${collapsed ? ' hide' : ''}">
-      ${groups.map((group) => `<label class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' ? ' busy' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}">
+      ${groups.map((group) => `<label class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' ? ' busy' : ''}${group.seen ? ' seen' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.seen ? ' — seen (Watcharr)' : ''}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}">
         <input type="checkbox" data-ep-check="${group.season}:${group.episode}"${group.selected ? ' checked' : ''}>
         <span>E${String(group.episode).padStart(2, '0')}</span>
       </label>`).join('') || '<span class="meta">no episodes listed</span>'}
@@ -4032,7 +4075,7 @@ function watcharrStatusText(status) {
   if (status.syncing) parts.push('syncing…');
   if (last) {
     parts.push(last.ok
-      ? `last sync ${String(last.at).slice(0, 16).replace('T', ' ')} (${last.reason}): ${last.pulled} pulled, ${last.pushedFinished} finished + ${last.pushedPlanned} planned pushed${last.applied ? `, ${last.applied} playlist item(s) ${status.onFinished === 'remove' ? 'removed' : 'disabled'}` : ''}${last.skipped ? `, ${last.skipped} skipped` : ''}${last.unmatched ? `, ${last.unmatched} without TMDB id` : ''}`
+      ? `last sync ${String(last.at).slice(0, 16).replace('T', ' ')} (${last.reason}): ${last.pulled} pulled, ${last.pushedFinished} finished${last.pushedEpisodes ? ` (+${last.pushedEpisodes} episodes)` : ''} + ${last.pushedPlanned} planned pushed${last.applied ? `, ${last.applied} playlist item(s) ${status.onFinished === 'remove' ? 'removed' : 'disabled'}` : ''}${last.skipped ? `, ${last.skipped} skipped` : ''}${last.unmatched ? `, ${last.unmatched} without TMDB id` : ''}`
       : `last sync ${String(last.at).slice(0, 16).replace('T', ' ')} failed: ${last.error}`);
   } else parts.push('no sync yet');
   if (remote.fetchedAt) parts.push(`Watcharr has ${remote.total} title(s): ${['FINISHED', 'WATCHING', 'PLANNED', 'HOLD', 'DROPPED'].filter((k) => counts[k]).map((k) => `${counts[k]} ${k.toLowerCase()}`).join(', ') || 'none'}`);
@@ -4060,7 +4103,9 @@ function watcharrPlanMarkup(summary, { preview }) {
   const label = {
     'push-finished': (a) => `→ Watcharr: FINISHED${a.via === 'update' ? ` (was ${a.from})` : ''}`,
     'push-planned': () => '→ Watcharr: PLANNED',
-    apply: (a) => `← playlist item ${a.what === 'remove' ? 'removed' : 'disabled'} (FINISHED in Watcharr)`,
+    'push-episode': () => '→ Watcharr: episode FINISHED',
+    'push-show': (a) => `→ Watcharr: show ${a.status || 'WATCHING'}${a.why ? ` (${a.why})` : ''}`,
+    apply: (a) => `← playlist item ${a.what === 'remove' ? 'removed' : 'disabled'} (${a.why || 'FINISHED in Watcharr'})`,
     skip: (a) => `skipped: ${a.why}`,
     duplicate: (a) => `duplicate: ${a.why}`,
     unmatched: (a) => `not synced: ${a.why}`,
@@ -4068,12 +4113,12 @@ function watcharrPlanMarkup(summary, { preview }) {
   if (!summary) return '';
   if (!summary.ok) return `<div class="param-msg err">${escapeHtml(summary.error || 'failed')}</div>`;
   const head = preview
-    ? `Preview — a sync now would: ${summary.pushedFinished} × FINISHED, ${summary.pushedPlanned} × PLANNED, ${summary.applied} playlist item(s) ${summary.applied ? '' : ''}${summary.applied ? 'disabled/removed' : 'touched'}${summary.skipped ? `, ${summary.skipped} skipped` : ''}${summary.unmatched ? `, ${summary.unmatched} without TMDB id` : ''}. Nothing has been changed yet.`
-    : `Done — ${summary.pushedFinished} × FINISHED, ${summary.pushedPlanned} × PLANNED pushed, ${summary.applied} playlist item(s) disabled/removed${summary.skipped ? `, ${summary.skipped} skipped` : ''}${summary.unmatched ? `, ${summary.unmatched} without TMDB id` : ''}.`;
-  const rows = actions.filter((a) => a.kind !== 'unmatched' || actions.length < 60).slice(0, 200).map((a) => `<tr><td>${escapeHtml(a.title || '')}${a.year ? ` <span class="mut">(${a.year})</span>` : ''} <span class="mut">${escapeHtml(a.type || '')}</span></td><td>${escapeHtml((label[a.kind] || (() => a.kind))(a))}</td></tr>`).join('');
+    ? `Preview — a sync now would: ${summary.pushedFinished} × FINISHED${summary.pushedEpisodes ? ` (+ ${summary.pushedEpisodes} episode${summary.pushedEpisodes === 1 ? '' : 's'})` : ''}, ${summary.pushedPlanned} × PLANNED, ${summary.applied} playlist item(s) ${summary.applied ? 'disabled/removed' : 'touched'}${summary.skipped ? `, ${summary.skipped} skipped` : ''}${summary.unmatched ? `, ${summary.unmatched} without TMDB id` : ''}. Nothing has been changed yet.`
+    : `Done — ${summary.pushedFinished} × FINISHED${summary.pushedEpisodes ? ` (+ ${summary.pushedEpisodes} episode${summary.pushedEpisodes === 1 ? '' : 's'})` : ''}, ${summary.pushedPlanned} × PLANNED pushed, ${summary.applied} playlist item(s) disabled/removed${summary.skipped ? `, ${summary.skipped} skipped` : ''}${summary.unmatched ? `, ${summary.unmatched} without TMDB id` : ''}.`;
+  const rows = actions.filter((a) => a.kind !== 'unmatched' || actions.length < 60).slice(0, 200).map((a) => `<tr><td>${escapeHtml(a.title || '')}${a.season && a.episode ? ` <b>${seriesLabel(a.season, a.episode)}</b>` : ''}${a.year ? ` <span class="mut">(${a.year})</span>` : ''} <span class="mut">${escapeHtml(a.type || '')}</span></td><td>${escapeHtml((label[a.kind] || (() => a.kind))(a))}</td></tr>`).join('');
   return `<div class="meta">${escapeHtml(head)}</div>
     ${rows ? `<table class="watcharr-plan" style="margin-top:6px"><tbody>${rows}</tbody></table>` : '<div class="mut">Nothing to do — both sides agree.</div>'}
-    ${preview && (summary.pushedFinished + summary.pushedPlanned + summary.applied) ? '<div class="row" style="margin-top:8px"><button type="button" class="btn sm pri" id="btn-watcharr-apply">✓ apply — sync now</button><button type="button" class="btn sm ghost" id="btn-watcharr-plan-close">close</button></div>' : '<div class="row" style="margin-top:8px"><button type="button" class="btn sm ghost" id="btn-watcharr-plan-close">close</button></div>'}`;
+    ${preview && (summary.pushedFinished + summary.pushedPlanned + summary.applied + (summary.pushedEpisodes || 0)) ? '<div class="row" style="margin-top:8px"><button type="button" class="btn sm pri" id="btn-watcharr-apply">✓ apply — sync now</button><button type="button" class="btn sm ghost" id="btn-watcharr-plan-close">close</button></div>' : '<div class="row" style="margin-top:8px"><button type="button" class="btn sm ghost" id="btn-watcharr-plan-close">close</button></div>'}`;
 }
 
 function showWatcharrPlan(summary, { preview }) {
@@ -4116,7 +4161,7 @@ function wireWatcharrTools() {
     try {
       const data = await api('/api/watcharr/sync', { method: 'POST', body: {}, silent: true });
       const summary = data.summary || {};
-      toast(summary.ok ? `Synced: ${summary.pulled} pulled, ${summary.pushedFinished} finished + ${summary.pushedPlanned} planned pushed` : `Sync failed: ${summary.error || data.error}`, summary.ok ? 'ok' : 'err', 8000);
+      toast(summary.ok ? `Synced: ${summary.pulled} pulled, ${summary.pushedFinished} finished${summary.pushedEpisodes ? ` (+${summary.pushedEpisodes} episodes)` : ''} + ${summary.pushedPlanned} planned pushed` : `Sync failed: ${summary.error || data.error}`, summary.ok ? 'ok' : 'err', 8000);
       showWatcharrPlan(summary, { preview: false });
       if (initialized.has('hist')) VMHistory?.refresh?.();
       if (initialized.has('list')) VMPlaylist.refresh?.().catch(() => {});

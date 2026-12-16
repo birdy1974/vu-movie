@@ -32,10 +32,22 @@ function fakeWatcharr() {
         if (state.watched.some((w) => w.content?.tmdbId === json.tmdbId && w.content?.type === json.contentType)) return send(400, { error: 'content already on watched list' });
         const entry = {
           id: state.nextId++, status: json.status, createdAt: json.watchedDate || '2026-10-24T10:00:00Z', updatedAt: json.watchedDate || '2026-10-24T10:00:00Z',
-          content: { tmdbId: json.tmdbId, title: `tmdb ${json.tmdbId}`, type: json.contentType, poster_path: null },
+          content: { tmdbId: json.tmdbId, title: TITLES[json.tmdbId] || `tmdb ${json.tmdbId}`, type: json.contentType, poster_path: null },
         };
         state.watched.push(entry);
         return send(200, entry);
+      }
+      if (req.method === 'POST' && req.url === '/api/watched/episode') {
+        const show = state.watched.find((w) => w.id === Number(json.watchedId));
+        if (!show || show.content?.type !== 'tv') return send(403, { error: 'failed or invalid watched entry targetted' });
+        show.watchedEpisodes = show.watchedEpisodes || [];
+        let ep = show.watchedEpisodes.find((e) => e.seasonNumber === json.seasonNumber && e.episodeNumber === json.episodeNumber);
+        if (ep) ep.status = json.status;
+        else { ep = { id: state.nextId++, seasonNumber: json.seasonNumber, episodeNumber: json.episodeNumber, status: json.status, createdAt: '2026-10-24T12:00:00Z', updatedAt: '2026-10-24T12:00:00Z' }; show.watchedEpisodes.push(ep); }
+        // Watcharr's own hook: a PLANNED show becomes WATCHING on the first finished episode.
+        let newShowStatus = '';
+        if (json.status === 'FINISHED' && (!show.status || show.status === 'PLANNED')) { show.status = 'WATCHING'; newShowStatus = 'WATCHING'; }
+        return send(200, { watchedEpisode: ep, update: false, statusChangedHookResponse: { newShowStatus } });
       }
       const put = /^\/api\/watched\/(\d+)$/.exec(req.url);
       if (req.method === 'PUT' && put) {
@@ -276,6 +288,147 @@ test('duplicates: two streams of one film are one Watcharr entry; a preview chan
   assert.equal(watcharr.start({ immediate: false }), true);
   assert.equal(watcharr.status().autoSync, false);
   watcharr.stop();
+  config.saveConfig({ watcharr: { enabled: false, autoSync: true } });
+});
+
+const TITLES = { 1438: 'The Wire', 1396: 'Breaking Bad' };
+const YEARS = { 1438: 2002, 1396: 2008, 4607: 2004 };
+const show = (id, tmdbId, status, title, episodes = [], extra = {}) => ({
+  id, status, createdAt: '2026-09-01T00:00:00Z', updatedAt: '2026-09-01T00:00:00Z',
+  content: { tmdbId, title, type: 'tv', release_date: `${YEARS[tmdbId] || 2002}-06-02T00:00:00Z`, poster_path: null },
+  watchedEpisodes: episodes.map(([seasonNumber, episodeNumber, st = 'FINISHED'], i) => ({ id: 900 + i, seasonNumber, episodeNumber, status: st, updatedAt: '2026-09-02T00:00:00Z' })),
+  ...extra,
+});
+
+test('series: progressOf, finished episodes and the next one to look for', () => {
+  const seasons = [{ season: 1, episodeCount: 3 }, { season: 2, episodeCount: 2 }];
+  const entry = watcharr.normaliseRemote(show(1, 1438, 'WATCHING', 'The Wire', [[1, 1], [1, 2]]));
+  assert.deepEqual(entry.episodes.get('s1e2'), { id: 901, status: 'FINISHED', updatedAt: '2026-09-02T00:00:00Z' });
+  const progress = watcharr.progressOf(entry, seasons);
+  assert.equal(progress.finished, 2);
+  assert.deepEqual(progress.last, { season: 1, episode: 2 });
+  assert.deepEqual(progress.next, { season: 1, episode: 3 });
+  assert.equal(progress.complete, false);
+  assert.equal(progress.total, 5);
+  const guessed = watcharr.progressOf(entry, null);
+  assert.deepEqual(guessed.next, { season: 1, episode: 3, guessed: true }, 'without TMDB: the episode after the last finished one');
+  const whole = watcharr.progressOf(watcharr.normaliseRemote(show(2, 1438, 'WATCHING', 'The Wire', [[1, 1], [1, 2], [1, 3], [2, 1], [2, 2]])), seasons);
+  assert.equal(whole.complete, true);
+  assert.equal(whole.next, null);
+  const bySeason = watcharr.progressOf(watcharr.normaliseRemote(show(3, 1438, 'WATCHING', 'The Wire', [], { watchedSeasons: [{ seasonNumber: 1, status: 'FINISHED' }] })), seasons);
+  assert.deepEqual(bySeason.next, { season: 2, episode: 1 }, 'a season marked as a whole counts for every episode in it');
+  assert.equal(bySeason.finished, 3);
+  const fresh = watcharr.progressOf(watcharr.normaliseRemote(show(4, 1438, 'PLANNED', 'The Wire')), seasons);
+  assert.deepEqual(fresh.next, { season: 1, episode: 1 });
+});
+
+test('series: episodes seen here → FINISHED there under the show, whole show FINISHED when complete, episodes FINISHED there → playlist', async (t) => {
+  const fake = await fakeWatcharr();
+  t.after(fake.close);
+  // TMDB: The Wire has 2 seasons of 2 episodes here (so "complete" is reachable).
+  const metadata = await import('../src/metadata/tmdb.js');
+  const originalSeasons = metadata.default?.getTVSeasons;
+  const seasonsOf = { 1438: [{ season: 1, episodeCount: 2 }, { season: 2, episodeCount: 2 }], 1396: [{ season: 1, episodeCount: 7 }] };
+  // showSeasons takes its fetcher as an argument; the sync uses the module one,
+  // so prime the cache the sync reads instead.
+  const { repo } = await import('../src/core/db.js');
+  for (const [id, seasons] of Object.entries(seasonsOf)) await repo.cacheSet(`watcharr:seasons:v1:${id}`, { seasons }, 3600);
+  void originalSeasons;
+
+  // Watcharr already: Breaking Bad WATCHING with S01E01+S01E02 finished; The Wire unknown.
+  fake.state.watched.push(show(1, 1396, 'WATCHING', 'Breaking Bad', [[1, 1], [1, 2]]));
+  config.saveConfig({ watcharr: { enabled: true, url: fake.url, username: 'bird', password: 'secret', onFinished: 'remove', autoSync: false, state: { pushed: {}, applied: [] } } });
+  for (const item of await playlist.entries()) await playlist.removeItem(item.streamId);
+
+  const make = (id, title, season, episode, tmdbId) => store.createStream({
+    id, title, year: 2002, kind: 'series', sourceId: 'wt', season, episode,
+    candidate: { url: `https://cdn.example/${id}.m3u8`, kind: 'hls', meta: { tmdbId } },
+  });
+  const w11 = await make('wire-11', 'The Wire S01E01', 1, 1, 1438);
+  const w12 = await make('wire-12', 'The Wire S01E02', 1, 2, 1438);
+  const w21 = await make('wire-21', 'The Wire S02E01', 2, 1, 1438);
+  const bb12 = await make('bb-12', 'Breaking Bad S01E02', 1, 2, 1396); // FINISHED in Watcharr already
+  const bb13 = await store.createStream({ id: 'bb-13', title: 'Breaking Bad S01E03', year: 2008, kind: 'series', sourceId: 'wt', candidate: { url: 'https://cdn.example/bb13.m3u8', kind: 'hls', meta: { tmdbId: 1396 } } }); // no season/episode fields: parsed from the title
+  await playlist.entries();
+  history.recordPlay({ streamId: w11.id, title: 'The Wire S01E01', year: 2002, kind: 'series', season: 1, episode: 1, playheadSec: 3400, durationSec: 3600, endedAt: '2026-10-20T21:00:00Z' });
+  history.recordPlay({ streamId: w12.id, title: 'The Wire S01E02', year: 2002, kind: 'series', season: 1, episode: 2, playheadSec: 3400, durationSec: 3600, endedAt: '2026-10-21T21:00:00Z' });
+  history.recordPlay({ streamId: bb13.id, title: 'Breaking Bad S01E03', year: 2008, kind: 'series', playheadSec: 2900, durationSec: 3000, endedAt: '2026-10-22T21:00:00Z' });
+
+  // Seen = per episode: S01E01's play does not make S02E01 seen.
+  assert.equal(history.watchStateFor({ streamId: w21.id, title: 'The Wire S02E01', kind: 'series', season: 2, episode: 1 }), null);
+  assert.equal(history.watchStateFor({ streamId: w12.id, title: 'The Wire S01E02', kind: 'series', season: 1, episode: 2 }).seen, true);
+
+  const preview = await watcharr.syncNow({ reason: 'preview', dryRun: true });
+  assert.equal(preview.ok, true, preview.error);
+  assert.deepEqual(preview.actions.filter((a) => a.kind === 'push-show').map((a) => [a.title, a.status]), [['The Wire', 'WATCHING']]);
+  assert.deepEqual(preview.actions.filter((a) => a.kind === 'push-episode').map((a) => `${a.title} ${a.season}x${a.episode}`).sort(), ['Breaking Bad 1x3', 'The Wire 1x1', 'The Wire 1x2']);
+  assert.deepEqual(preview.actions.filter((a) => a.kind === 'apply').map((a) => `${a.title} ${a.season}x${a.episode}`).sort(), ['Breaking Bad 1x2', 'Breaking Bad 1x3', 'The Wire 1x1', 'The Wire 1x2']);
+  assert.equal(fake.state.watched.length, 1, 'a preview sends nothing');
+
+  const real = await watcharr.syncNow({ reason: 'manual' });
+  assert.equal(real.ok, true, real.error);
+  assert.equal(real.pushedEpisodes, 3);
+  assert.equal(real.applied, 4);
+  const wire = fake.state.watched.find((w) => w.content.tmdbId === 1438);
+  assert.ok(wire, 'the show was created');
+  assert.equal(wire.status, 'WATCHING');
+  assert.deepEqual(wire.watchedEpisodes.map((e) => `${e.seasonNumber}x${e.episodeNumber}:${e.status}`), ['1x1:FINISHED', '1x2:FINISHED']);
+  const bb = fake.state.watched.find((w) => w.content.tmdbId === 1396);
+  assert.deepEqual(bb.watchedEpisodes.map((e) => `${e.seasonNumber}x${e.episodeNumber}`), ['1x1', '1x2', '1x3']);
+  const items = await playlist.entries();
+  assert.deepEqual(items.map((item) => item.streamId).sort(), [w21.id], 'only the unseen episode stays');
+  assert.equal(playlist.removalHistory().find((event) => event.streamId === bb12.id).reason, 'watched');
+
+  // Progress + the watchlist: The Wire → next S02E01 (TMDB counts), Breaking Bad → next S01E04.
+  const progress = await watcharr.seriesProgress({ tmdbId: 1438 });
+  assert.deepEqual(progress.next, { season: 2, episode: 1 });
+  assert.equal(progress.finished, 2);
+  assert.deepEqual((await watcharr.finishedEpisodes(1396)).map((e) => `${e.season}x${e.episode}`), ['1x1', '1x2', '1x3']);
+  const rail = watcharr.plannedTitles();
+  assert.deepEqual(rail.map((row) => [row.title, row.status, row.progress?.next?.season, row.progress?.next?.episode]).sort((a, b) => a[0].localeCompare(b[0])), [['Breaking Bad', 'WATCHING', 1, 4], ['The Wire', 'WATCHING', 2, 1]]);
+
+  // The known index tags the show in Search with its progress, hides nothing.
+  const split = history.partitionKnown([{ title: 'The Wire', year: 2002, kind: 'series' }, { title: 'Breaking Bad', year: 2008, kind: 'series' }], await playlist.knownTitles());
+  assert.equal(split.results.length, 2);
+  assert.equal(split.results[0].known.state, 'in-playlist', 'S02E01 is still in the playlist');
+  assert.equal(split.results[1].known.state, 'tracked-elsewhere');
+  assert.deepEqual(split.results[1].known.progress.next, { season: 1, episode: 4 });
+
+  // The playlist row says what Watcharr says about *that* episode.
+  const external = await watcharr.externalStateFor({ title: 'The Wire S01E02', year: 2002, kind: 'series', tmdbId: 1438, season: 1, episode: 2 });
+  assert.equal(external.status, 'FINISHED');
+  assert.equal(external.scope, 'episode');
+  const unseen = await watcharr.externalStateFor({ title: 'The Wire S02E01', year: 2002, kind: 'series', tmdbId: 1438, season: 2, episode: 1 });
+  assert.equal(unseen.scope, 'show');
+  assert.equal(unseen.status, 'WATCHING');
+
+  // Second pass: nothing is sent twice.
+  const calls = fake.state.calls.length;
+  const again = await watcharr.syncNow({ reason: 'again' });
+  assert.equal(again.pushedEpisodes + again.applied + again.pushedPlanned, 0);
+  assert.equal(fake.state.calls.length - calls, 1);
+
+  // Finish The Wire: S02E01 and S02E02 seen → the show becomes FINISHED (all 4 episodes).
+  history.recordPlay({ streamId: w21.id, title: 'The Wire S02E01', year: 2002, kind: 'series', season: 2, episode: 1, playheadSec: 3400, durationSec: 3600, endedAt: '2026-10-23T21:00:00Z' });
+  const w22 = await make('wire-22', 'The Wire S02E02', 2, 2, 1438);
+  await playlist.entries();
+  history.recordPlay({ streamId: w22.id, title: 'The Wire S02E02', year: 2002, kind: 'series', season: 2, episode: 2, playheadSec: 3400, durationSec: 3600, endedAt: '2026-10-24T21:00:00Z' });
+  const last = await watcharr.syncNow({ reason: 'finale' });
+  assert.equal(last.pushedEpisodes, 2);
+  assert.equal(last.pushedFinished, 1, 'the show itself');
+  assert.equal(fake.state.watched.find((w) => w.content.tmdbId === 1438).status, 'FINISHED');
+  assert.ok(last.actions.some((a) => a.kind === 'push-show' && a.status === 'FINISHED'));
+  assert.equal((await playlist.entries()).length, 0, 'every episode left the playlist');
+  const done = history.partitionKnown([{ title: 'The Wire', year: 2002, kind: 'series' }], await playlist.knownTitles());
+  assert.equal(done.results[0].known.state, 'seen-elsewhere', 'a FINISHED show is seen — still shown (series are tagged, not hidden)');
+  assert.equal(watcharr.plannedTitles().some((row) => row.title === 'The Wire'), false);
+
+  // A show PLANNED in Watcharr with nothing local: on the rail with S01E01 as next.
+  fake.state.watched.push(show(50, 4607, 'PLANNED', 'Lost'));
+  await watcharr.syncNow({ reason: 'planned' });
+  const lost = watcharr.plannedTitles().find((row) => row.title === 'Lost');
+  assert.equal(lost.status, 'PLANNED');
+  assert.deepEqual(lost.progress.next, { season: 1, episode: 1, guessed: true }, 'no TMDB seasons cached: guessed');
   config.saveConfig({ watcharr: { enabled: false, autoSync: true } });
 });
 

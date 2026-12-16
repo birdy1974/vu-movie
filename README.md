@@ -243,9 +243,26 @@ permissions, Container Manager project import, firewall, where the data lives).
   as the same film; an episode (season + episode) is its own title. Matching
   is by TMDB id: a title that came from a source without one is looked up by
   title and year with the TMDB key from Metadata (an exact, unambiguous hit
-  only), and stays on the *not matched* list otherwise. Movies and whole
-  series (Watcharr's `tv`, status only); per-episode progress is not synced
-  yet. `GET /api/watcharr/status`, `POST /api/watcharr/sync` (`{ dryRun:
+  only), and stays on the *not matched* list otherwise. *Series, per
+  episode:* a series stream is an episode of a show (the `season`/`episode`
+  fields, else `S01E02` / `1x02` in the title; the show is looked up as TMDB
+  `tv` with the episode code stripped). An episode seen here is ticked
+  **FINISHED** under the show in Watcharr (`POST /api/watched/episode`; the
+  show is added as WATCHING when Watcharr does not have it, PLANNED becomes
+  WATCHING), and when every episode TMDB lists is finished the show itself
+  becomes FINISHED. The other way, an episode FINISHED there — on its own,
+  through its season, or because the show is FINISHED/DROPPED — leaves the
+  playlist (same **Playlist item FINISHED in Watcharr** setting) while the
+  show stays findable: series are never hidden from Search, they are tagged
+  (*in playlist S01E03*, *seen (Watcharr)*, or *next S01E04 (Watcharr)* for
+  a show you are watching there). The **☑ Watcharr watchlist** also lists
+  the shows WATCHING there with *n of m episodes seen · next S02E01*; pick one
+  and the episode picker opens on that season with the seen episodes struck
+  out and the unseen ones selected (`GET /api/find/series` carries a
+  `watcharr` block, `GET /api/watcharr/series?title|tmdbId` answers alone).
+  Season/episode counts come from TMDB (cached a day); without a TMDB key
+  the next episode is the one after the last finished and marked *?*.
+  `GET /api/watcharr/status`, `POST /api/watcharr/sync` (`{ dryRun:
   true }` = preview), `POST /api/watcharr/test`, `GET
   /api/discovery/watchlist`; env `WATCHARR_ENABLED`, `WATCHARR_URL`,
   `WATCHARR_USERNAME`, `WATCHARR_PASSWORD` seed the settings.

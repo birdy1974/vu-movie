@@ -580,7 +580,9 @@ const VMPlaylist = (() => {
     const word = { finished: '✓ seen', planned: 'planned', watching: 'watching', dropped: 'dropped', hold: 'on hold' }[status] || status;
     const cls = status === 'finished' ? 'ok' : status === 'planned' ? 'info' : status === 'dropped' ? 'warn' : '';
     const when = external.at ? ` · ${String(external.at).slice(0, 10)}` : '';
-    return `<span title="${escapeHtml(`status in Watcharr: ${external.status}${when}`)}">${tag(`${word} (Watcharr)`, cls)}</span>`;
+    // A series row: "seen" is about this episode, "watching"/"planned" about the show.
+    const scope = external.scope === 'episode' && external.season ? ` S${String(external.season).padStart(2, '0')}E${String(external.episode || 0).padStart(2, '0')}` : external.scope === 'show' ? ' show' : '';
+    return `<span title="${escapeHtml(`status in Watcharr${scope}: ${external.status}${when}`)}">${tag(`${word}${scope} (Watcharr)`, cls)}</span>`;
   }
 
   function watchTagMarkup(watch) {

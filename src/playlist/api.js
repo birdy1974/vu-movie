@@ -291,7 +291,11 @@ router.get('/viewing', wrap(async (req, res) => {
   const baseUrl = baseUrlFrom(req);
   const rows = [];
   const seen = new Set();
-  const keyOf = (entry) => `${history.titleKey(entry)}|${Number(entry.year) || ''}`;
+  // One row per title — per episode for a series (the title key is the show).
+  const keyOf = (entry) => {
+    const ep = history.episodeOf(entry);
+    return `${history.titleKey(entry)}|${Number(entry.year) || ''}${ep ? `|s${ep.season}e${ep.episode}` : ''}`;
+  };
   const push = (row) => {
     if (seen.has(row.key)) return;
     seen.add(row.key);
@@ -299,7 +303,7 @@ router.get('/viewing', wrap(async (req, res) => {
   };
   for (const entry of await playlist.entries({ baseUrl })) {
     const stream = entry.stream;
-    const subject = { streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind };
+    const subject = { streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind, ...history.episodeOf(stream) };
     push({
       key: keyOf(subject), ...subject, kind: history.kindOf(stream.kind), state: 'in-playlist',
       poster: stream.poster ? publicPosterUrl(stream.poster, stream.payload?.meta?.posterReferer || '') : '',
@@ -307,7 +311,7 @@ router.get('/viewing', wrap(async (req, res) => {
     });
   }
   for (const event of playlist.removalHistory()) {
-    const subject = { streamId: event.streamId, title: event.title, year: event.year, kind: event.kind, tmdbId: event.tmdbId };
+    const subject = { streamId: event.streamId, title: event.title, year: event.year, kind: event.kind, tmdbId: event.tmdbId, ...history.episodeOf(event) };
     // The same title removed twice keeps the newest removal (the list is newest first).
     push({
       key: keyOf(subject), ...subject, state: 'removed',
@@ -319,7 +323,7 @@ router.get('/viewing', wrap(async (req, res) => {
     });
   }
   for (const play of history.listPlays()) {
-    const subject = { streamId: play.streamId, title: play.title, year: play.year, kind: play.kind, tmdbId: play.tmdbId };
+    const subject = { streamId: play.streamId, title: play.title, year: play.year, kind: play.kind, tmdbId: play.tmdbId, ...history.episodeOf(play) };
     push({
       key: keyOf(subject), ...subject, state: 'gone', poster: '', addedAt: null, removal: null,
       watch: playlist.watchState(subject),
@@ -333,7 +337,7 @@ router.get('/viewing', wrap(async (req, res) => {
     const subject = { streamId: null, title: seen.title, year: seen.year, kind: seen.kind, tmdbId: seen.tmdbId };
     push({
       key: keyOf(subject), ...subject, state: 'watcharr', poster: '', addedAt: null, removal: null, watch: null,
-      external: { source: 'watcharr', status: seen.status, at: seen.at, watcharrId: seen.watcharrId },
+      external: { source: 'watcharr', status: seen.status, at: seen.at, watcharrId: seen.watcharrId, scope: seen.kind === 'series' ? 'show' : 'title', ...(seen.progress ? { progress: seen.progress } : {}) },
     });
   }
   const local = rows.filter((row) => row.state !== 'watcharr');

@@ -232,6 +232,8 @@ function removalEventFor(item, { stream = null, additions = [], reason = 'remove
     sourceId: pick(stream?.sourceId, stream?.source_id, last?.sourceId),
     tmdbId: pick(stream?.tmdbId, stream?.tmdb_id, meta.tmdbId, meta.tmdb_id, last?.tmdbId),
     imdbId: pick(stream?.imdbId, stream?.imdb_id, meta.imdbId, meta.imdb_id, last?.imdbId),
+    season: pick(stream?.season, stream?.upstream?.season),
+    episode: pick(stream?.episode, stream?.upstream?.episode),
     addedAt: pick(item.addedAt, last?.addedAt),
     removedAt: new Date().toISOString(),
     reason,
@@ -381,7 +383,8 @@ export async function sync({ persist = true } = {}) {
  */
 export function titleKeys(stream = {}) {
   const tmdbId = stream.tmdbId || stream.payload?.meta?.tmdbId || stream.meta?.tmdbId || stream.candidate?.meta?.tmdbId || null;
-  const episode = Number(stream.season) && Number(stream.episode) ? `|s${Number(stream.season)}e${Number(stream.episode)}` : '';
+  const se = history.kindOf(stream.kind) === 'series' ? history.episodeOf(stream) : null;
+  const episode = se ? `|s${se.season}e${se.episode}` : '';
   const kind = history.kindOf(stream.kind);
   return {
     tmdb: tmdbId ? `tmdb:${kind}:${tmdbId}${episode}` : null,
@@ -469,11 +472,13 @@ export async function entries({ baseUrl = '' } = {}) {
       urls: store.urlsFor(stream, baseUrl),
       session: session ? relay.publicSession(session) : null,
       // How far it has been played across sessions; null until the first play.
-      watch: history.watchStateFor({ streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind }),
-      // What Watcharr says about it ({ source, status, at }), null when unknown or not configured.
+      watch: history.watchStateFor({ streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind, ...history.episodeOf(stream) }),
+      // What Watcharr says about it ({ source, status, at, scope }) — for an
+      // episode: that episode, else the show; null when unknown or not configured.
       external: await watcharr.externalStateFor({
         title: stream.title, year: stream.year, kind: stream.kind,
         tmdbId: stream.tmdbId || stream.payload?.meta?.tmdbId || null,
+        ...history.episodeOf(stream),
       }),
     });
   }
@@ -581,6 +586,7 @@ export async function knownTitles() {
       streamId: item.streamId, title, year: stream?.year ?? last?.year, kind: stream?.kind || last?.kind,
       tmdbId: stream?.tmdbId || meta.tmdbId || last?.tmdbId || null,
       imdbId: stream?.imdbId || meta.imdbId || last?.imdbId || null,
+      ...history.episodeOf({ ...(stream || {}), title }),
     });
   }
   return history.buildKnownIndex({ items: snapshots, removals: history.listRemovals(), external: watcharr.seenTitles() });
