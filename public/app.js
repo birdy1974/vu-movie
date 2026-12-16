@@ -168,6 +168,27 @@ async function openPage(page, { force = false } = {}) {
 const dot = (value) => (value === true ? 'ok' : value === false ? 'err' : 'warn');
 
 /**
+ * `POST /api/streams` with the duplicate question: when the film is already in
+ * the playlist through another stream the server answers 409 and the user is
+ * asked whether a second copy (another source or quality) is wanted.
+ */
+async function createStreamChecked(body, opts = {}) {
+  try {
+    return await api('/api/streams', { ...opts, method: 'POST', body, silent: true });
+  } catch (error) {
+    if (error?.data?.code !== 'duplicate') {
+      if (!opts.silent) toast(`/api/streams: ${error.message}`, 'err');
+      throw error;
+    }
+    const existing = error.data.duplicate?.existing || [];
+    const lines = existing.slice(0, 4).map((item) => `  • ${item.title}${item.year ? ` (${item.year})` : ''}${item.sourceId ? ` — source ${item.sourceId}` : ''}${item.enabled === false ? ' (disabled)' : ''}`);
+    const ok = window.confirm(`${error.message}.\n\nAlready in the playlist:\n${lines.join('\n')}\n\nAdd this second copy anyway? (Another source or quality of the same film — it shows up as “duplicate” on the Playlist tab, and Watcharr gets the title once.)`);
+    if (!ok) throw Object.assign(new Error('not added — already in the playlist'), { data: error.data, cancelled: true });
+    return api('/api/streams', { ...opts, method: 'POST', body: { ...body, allowDuplicate: true }, silent: true });
+  }
+}
+
+/**
  * Is the Watcharr sync on? Drives the "Watcharr watchlist" button in Search
  * and the Watcharr tab of the Discover dialog; refreshed after Settings saves.
  */
@@ -1778,7 +1799,7 @@ async function addCandidateToPlaylist(index, { candidate: override = null, seaso
       season: isSeries ? se : (selection.season || null),
       episode: isSeries ? ep : (selection.episode || null),
     };
-    const data = await api('/api/streams', { method: 'POST', body });
+    const data = await createStreamChecked(body);
     await VMPlaylist.refresh();
     toast(`Added “${data.stream.title}” to the playlist`, 'ok');
     if (btn) btn.textContent = '✓ added';
@@ -1786,7 +1807,7 @@ async function addCandidateToPlaylist(index, { candidate: override = null, seaso
     if (note) note.innerHTML = `added · <a href="#list" data-go-list>open the playlist</a>`;
     return data.stream;
   } catch (error) {
-    toast(error.message, 'err');
+    toast(error.message, error.cancelled ? 'info' : 'err');
     if (btn) btn.disabled = false;
     return null;
   }
@@ -3839,7 +3860,7 @@ const SETTINGS_SECTIONS = [
     key: 'watcharr', title: 'Watcharr',
     fields: [
       ['enabled', 'bool'], ['url', 'text'], ['username', 'text'], ['password', 'password'],
-      ['syncIntervalMinutes', 'number'], ['pushFinished', 'bool'], ['pushPlanned', 'bool'],
+      ['autoSync', 'bool'], ['syncIntervalMinutes', 'number'], ['pushFinished', 'bool'], ['pushPlanned', 'bool'],
       ['pullHide', 'bool'], ['onFinished', 'select', ['none', 'disable', 'remove']],
     ],
   },
@@ -3891,7 +3912,8 @@ const SETTINGS_LABELS = {
   'watcharr.url': ['Watcharr URL', 'Where the Watcharr web UI lives as seen from the vu-movie container, e.g. http://192.168.1.10:3080 — a different Docker stack means the host IP, not a service name.'],
   'watcharr.username': ['Username', 'The Watcharr account whose watched list is synced (local account — Jellyfin/Plex logins are not supported).'],
   'watcharr.password': ['Password', 'Stored in /config/vumovie.json, never shown again here.'],
-  'watcharr.syncIntervalMinutes': ['Sync every (minutes)', 'Full two-way pass. 0 switches the timer off; seen/added events still trigger a sync.'],
+  'watcharr.autoSync': ['Sync automatically', 'On: a pass runs after start, on the interval and a few seconds after a title is seen or added. Off: nothing happens until you press “preview” or “sync now” here (or ⇄ on the History tab).'],
+  'watcharr.syncIntervalMinutes': ['Sync every (minutes)', 'Full two-way pass while “sync automatically” is on. 0 switches the timer off; seen/added events still trigger a sync.'],
   'watcharr.pushFinished': ['Push “seen” → FINISHED', 'A title that reached the seen share here is marked FINISHED in Watcharr, dated with the last play. A DROPPED/HOLD you set in Watcharr after that play is respected.'],
   'watcharr.pushPlanned': ['Push “added” → PLANNED', 'A playlist item Watcharr does not know yet is added there as PLANNED — once; deleting it in Watcharr does not bring it back.'],
   'watcharr.pullHide': ['Hide what Watcharr has seen', 'FINISHED and DROPPED titles in Watcharr are left out of Search and Discover (like removed titles) and tagged in the playlist and History.'],
@@ -3993,9 +4015,11 @@ function xtreamAccountNote(playlistSection = {}) {
 function watcharrTools() {
   return `<div class="row" style="margin-top:10px">
       <button type="button" class="btn sm ghost" id="btn-watcharr-test" title="log in with the URL/username/password as typed above (unsaved values are used)">⇄ test connection</button>
-      <button type="button" class="btn sm ghost" id="btn-watcharr-sync" title="run a full two-way pass now with the saved settings">↻ sync now</button>
+      <button type="button" class="btn sm ghost" id="btn-watcharr-preview" title="show what a sync would do — nothing is changed in Watcharr or in the playlist">👁 preview</button>
+      <button type="button" class="btn sm" id="btn-watcharr-sync" title="run a full two-way pass now with the saved settings">↻ sync now</button>
     </div>
-    <div class="mut" id="watcharr-status" role="status" aria-live="polite" style="margin-top:8px">…</div>`;
+    <div class="mut" id="watcharr-status" role="status" aria-live="polite" style="margin-top:8px">…</div>
+    <div id="watcharr-plan" class="hide" style="margin-top:8px"></div>`;
 }
 
 function watcharrStatusText(status) {
@@ -4013,6 +4037,9 @@ function watcharrStatusText(status) {
   } else parts.push('no sync yet');
   if (remote.fetchedAt) parts.push(`Watcharr has ${remote.total} title(s): ${['FINISHED', 'WATCHING', 'PLANNED', 'HOLD', 'DROPPED'].filter((k) => counts[k]).map((k) => `${counts[k]} ${k.toLowerCase()}`).join(', ') || 'none'}`);
   if (status.enabled && !status.tmdbConfigured) parts.push('no TMDB key (Metadata): only titles that already carry a TMDB id are synced');
+  if (status.enabled && !status.autoSync) parts.push('manual only — nothing runs until you press preview / sync now');
+  const twice = status.playlistDuplicates || [];
+  if (twice.length) parts.push(`${twice.length} title(s) in the playlist more than once — Watcharr gets each once; the copies are tagged “duplicate” on the Playlist tab: ${twice.slice(0, 3).map((d) => `${d.title} ×${d.streams.length}`).join(', ')}${twice.length > 3 ? ' …' : ''}`);
   if (status.unmatched?.length) parts.push(`not matched to TMDB (not synced): ${status.unmatched.slice(0, 5).map((u) => `${u.title}${u.year ? ` (${u.year})` : ''}`).join(', ')}${status.unmatched.length > 5 ? ` +${status.unmatched.length - 5}` : ''}`);
   return parts.join(' · ');
 }
@@ -4021,10 +4048,56 @@ async function renderWatcharrStatus() {
   const out = $('#watcharr-status');
   if (!out) return;
   const status = await refreshWatcharrPresence();
+  if (status?.enabled) {
+    try { status.playlistDuplicates = (await api('/api/playlist/duplicates', { silent: true })).groups || []; } catch { status.playlistDuplicates = []; }
+  }
   out.textContent = watcharrStatusText(status);
 }
 
+/** The action list of a preview (or of the pass just run), as a short table. */
+function watcharrPlanMarkup(summary, { preview }) {
+  const actions = Array.isArray(summary?.actions) ? summary.actions : [];
+  const label = {
+    'push-finished': (a) => `→ Watcharr: FINISHED${a.via === 'update' ? ` (was ${a.from})` : ''}`,
+    'push-planned': () => '→ Watcharr: PLANNED',
+    apply: (a) => `← playlist item ${a.what === 'remove' ? 'removed' : 'disabled'} (FINISHED in Watcharr)`,
+    skip: (a) => `skipped: ${a.why}`,
+    duplicate: (a) => `duplicate: ${a.why}`,
+    unmatched: (a) => `not synced: ${a.why}`,
+  };
+  if (!summary) return '';
+  if (!summary.ok) return `<div class="param-msg err">${escapeHtml(summary.error || 'failed')}</div>`;
+  const head = preview
+    ? `Preview — a sync now would: ${summary.pushedFinished} × FINISHED, ${summary.pushedPlanned} × PLANNED, ${summary.applied} playlist item(s) ${summary.applied ? '' : ''}${summary.applied ? 'disabled/removed' : 'touched'}${summary.skipped ? `, ${summary.skipped} skipped` : ''}${summary.unmatched ? `, ${summary.unmatched} without TMDB id` : ''}. Nothing has been changed yet.`
+    : `Done — ${summary.pushedFinished} × FINISHED, ${summary.pushedPlanned} × PLANNED pushed, ${summary.applied} playlist item(s) disabled/removed${summary.skipped ? `, ${summary.skipped} skipped` : ''}${summary.unmatched ? `, ${summary.unmatched} without TMDB id` : ''}.`;
+  const rows = actions.filter((a) => a.kind !== 'unmatched' || actions.length < 60).slice(0, 200).map((a) => `<tr><td>${escapeHtml(a.title || '')}${a.year ? ` <span class="mut">(${a.year})</span>` : ''} <span class="mut">${escapeHtml(a.type || '')}</span></td><td>${escapeHtml((label[a.kind] || (() => a.kind))(a))}</td></tr>`).join('');
+  return `<div class="meta">${escapeHtml(head)}</div>
+    ${rows ? `<table class="watcharr-plan" style="margin-top:6px"><tbody>${rows}</tbody></table>` : '<div class="mut">Nothing to do — both sides agree.</div>'}
+    ${preview && (summary.pushedFinished + summary.pushedPlanned + summary.applied) ? '<div class="row" style="margin-top:8px"><button type="button" class="btn sm pri" id="btn-watcharr-apply">✓ apply — sync now</button><button type="button" class="btn sm ghost" id="btn-watcharr-plan-close">close</button></div>' : '<div class="row" style="margin-top:8px"><button type="button" class="btn sm ghost" id="btn-watcharr-plan-close">close</button></div>'}`;
+}
+
+function showWatcharrPlan(summary, { preview }) {
+  const host = $('#watcharr-plan');
+  if (!host) return;
+  host.innerHTML = watcharrPlanMarkup(summary, { preview });
+  host.classList.remove('hide');
+  $('#btn-watcharr-plan-close', host)?.addEventListener('click', () => { host.classList.add('hide'); host.innerHTML = ''; });
+  $('#btn-watcharr-apply', host)?.addEventListener('click', () => $('#btn-watcharr-sync')?.click());
+}
+
 function wireWatcharrTools() {
+  $('#btn-watcharr-preview')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const host = $('#watcharr-plan');
+    if (host) { host.classList.remove('hide'); host.innerHTML = '<div class="meta"><span class="spin"></span> Reading the Watcharr list and comparing…</div>'; }
+    try {
+      const data = await api('/api/watcharr/sync', { method: 'POST', body: { dryRun: true }, silent: true });
+      showWatcharrPlan(data.summary, { preview: true });
+    } catch (error) {
+      showWatcharrPlan(error?.data?.summary || { ok: false, error: error.message }, { preview: true });
+    } finally { button.disabled = false; }
+  });
   $('#btn-watcharr-test')?.addEventListener('click', async (event) => {
     const button = event.currentTarget;
     const body = { url: $('#set-watcharr-url')?.value || '', username: $('#set-watcharr-username')?.value || '', password: $('#set-watcharr-password')?.value || '' };
@@ -4044,8 +4117,13 @@ function wireWatcharrTools() {
       const data = await api('/api/watcharr/sync', { method: 'POST', body: {}, silent: true });
       const summary = data.summary || {};
       toast(summary.ok ? `Synced: ${summary.pulled} pulled, ${summary.pushedFinished} finished + ${summary.pushedPlanned} planned pushed` : `Sync failed: ${summary.error || data.error}`, summary.ok ? 'ok' : 'err', 8000);
+      showWatcharrPlan(summary, { preview: false });
       if (initialized.has('hist')) VMHistory?.refresh?.();
-    } catch (error) { toast(error.message, 'err', 10000); } finally {
+      if (initialized.has('list')) VMPlaylist.refresh?.().catch(() => {});
+    } catch (error) {
+      toast(error?.data?.summary?.error || error.message, 'err', 10000);
+      showWatcharrPlan(error?.data?.summary || { ok: false, error: error.message }, { preview: false });
+    } finally {
       button.disabled = false;
       renderWatcharrStatus().catch(() => {});
     }
@@ -4647,23 +4725,20 @@ async function mobileAdd(index) {
   if (!candidate || !group) return;
   const entry = candidate._entry || {};
   try {
-    await api('/api/streams', {
-      method: 'POST',
-      body: {
-        title: group.title,
-        year: entry.year || group.year || null,
-        kind: entry.kind || group.kind || 'movie',
-        poster: group.poster || entry.poster || '',
-        description: entry.description || '',
-        sourceId: candidate.sourceId || entry.sourceId || '',
-        candidate: { url: candidate.url, quality: candidate.quality, label: candidate.label, sourceId: candidate.sourceId || entry.sourceId, kind: candidate.kind, headers: candidate.headers, variants: candidate.variants, probe: candidate.probe },
-      },
+    await createStreamChecked({
+      title: group.title,
+      year: entry.year || group.year || null,
+      kind: entry.kind || group.kind || 'movie',
+      poster: group.poster || entry.poster || '',
+      description: entry.description || '',
+      sourceId: candidate.sourceId || entry.sourceId || '',
+      candidate: { url: candidate.url, quality: candidate.quality, label: candidate.label, sourceId: candidate.sourceId || entry.sourceId, kind: candidate.kind, headers: candidate.headers, variants: candidate.variants, probe: candidate.probe },
     });
     await VMPlaylist.refresh({ render: false });
     refreshMobile();
     toast(`“${group.title}” added to the playlist`, 'ok');
   } catch (error) {
-    toast(error.message, 'err');
+    toast(error.message, error.cancelled ? 'info' : 'err');
   }
 }
 
@@ -5049,9 +5124,7 @@ async function mobAddSeriesCandidate(candidate, season, episode, button = null) 
   try {
     const se = Number(season ?? candidate.season) || null;
     const ep = Number(episode ?? candidate.episode) || null;
-    const data = await api('/api/streams', {
-      method: 'POST',
-      body: {
+    const data = await createStreamChecked({
         title: se && ep ? `${group.title} ${seriesLabel(se, ep)}` : group.title,
         year: entry.year || group.year || null,
         kind: entry.kind || group.kind || 'series',
@@ -5070,7 +5143,6 @@ async function mobAddSeriesCandidate(candidate, season, episode, button = null) 
         },
         season: se,
         episode: ep,
-      },
     });
     await VMPlaylist.refresh({ render: false });
     refreshMobile();
@@ -5078,7 +5150,7 @@ async function mobAddSeriesCandidate(candidate, season, episode, button = null) 
     if (button) button.textContent = '✓ added';
     return data.stream;
   } catch (error) {
-    toast(error.message, 'err');
+    toast(error.message, error.cancelled ? 'info' : 'err');
     if (button) button.disabled = false;
     return null;
   }

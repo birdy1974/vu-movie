@@ -565,6 +565,14 @@ const VMPlaylist = (() => {
    * title (play head vs length, measured on the relay — see
    * playlist/history.js). Nothing until the title has been played once.
    */
+  /** "duplicate ×2" when other playlist items are the same title (another source or quality). */
+  function duplicateTagMarkup(item) {
+    const others = item.duplicateOf || [];
+    if (!others.length) return '';
+    const names = others.map((id) => { const other = itemFor(id); return other ? `${other.title}${other.sourceId ? ` (${other.sourceId})` : ''}` : id; });
+    return `<span title="${escapeHtml(`the same title is also in the playlist as: ${names.join(', ')} — keep the copy you want and remove the other${others.length > 1 ? 's' : ''}`)}">${tag(`duplicate ×${others.length + 1}`, 'warn')}</span>`;
+  }
+
   /** "seen (Watcharr)" when the synced Watcharr has the title as FINISHED; "planned (Watcharr)" etc. otherwise. */
   function externalTagMarkup(external) {
     if (!external?.status) return '';
@@ -600,7 +608,7 @@ const VMPlaylist = (() => {
       : tag('no subtitle');
     const templateTag = item.hasTemplate ? tag(templateLabel(item), 'alt') : tag(templateLabel(item));
     const session = item.session ? tag(`${item.session.clients || 0} client(s)`, 'info') : '';
-    const watch = watchTagMarkup(item.watch) + externalTagMarkup(item.external);
+    const watch = watchTagMarkup(item.watch) + externalTagMarkup(item.external) + duplicateTagMarkup(item);
     const health = healthOf(item.streamId);
     const broken = ['dead', 'expired'].includes(health?.state)
       || readinessOf(item.streamId)?.state === 'failed';
@@ -642,7 +650,8 @@ const VMPlaylist = (() => {
     const summary = state.playlist.summary || {};
     const summaryEl = $('#list-summary');
     if (summaryEl) {
-      summaryEl.textContent = `${summary.enabled ?? 0} of ${summary.total ?? list.length} enabled · ${summary.withTemplate ?? 0} with template · ${summary.withSubtitle ?? 0} with subtitle`;
+      const twice = list.filter((item) => (item.duplicateOf || []).length).length;
+      summaryEl.textContent = `${summary.enabled ?? 0} of ${summary.total ?? list.length} enabled · ${summary.withTemplate ?? 0} with template · ${summary.withSubtitle ?? 0} with subtitle${twice ? ` · ${twice} items are copies of another title` : ''}`;
     }
     const hint = $('#list-hint');
     if (hint) {

@@ -195,7 +195,8 @@ async function api(path, opts = {}) {
   if (!res.ok || data?.ok === false) {
     const message = data?.error || `HTTP ${res.status}`;
     if (!silent) toast(`${path}: ${message}`, 'err');
-    throw new Error(message);
+    // The answer travels with the error: a 409 "duplicate" carries what exists.
+    throw Object.assign(new Error(message), { status: res.status, data });
   }
   return data;
 }

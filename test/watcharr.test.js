@@ -29,6 +29,7 @@ function fakeWatcharr() {
       if (state.expireOnce) { state.expireOnce = false; state.token = 'jwt-token-2'; return send(401, { error: 'expired' }); }
       if (req.method === 'GET' && req.url === '/api/watched') return send(200, state.watched);
       if (req.method === 'POST' && req.url === '/api/watched') {
+        if (state.watched.some((w) => w.content?.tmdbId === json.tmdbId && w.content?.type === json.contentType)) return send(400, { error: 'content already on watched list' });
         const entry = {
           id: state.nextId++, status: json.status, createdAt: json.watchedDate || '2026-10-24T10:00:00Z', updatedAt: json.watchedDate || '2026-10-24T10:00:00Z',
           content: { tmdbId: json.tmdbId, title: `tmdb ${json.tmdbId}`, type: json.contentType, poster_path: null },
@@ -206,6 +207,78 @@ test('sync: pushes FINISHED and PLANNED, pulls seen titles into the known index,
   config.saveConfig({ watcharr: { enabled: false } });
 });
 
+test('duplicates: two streams of one film are one Watcharr entry; a preview changes nothing; "already on list" is not an error', async (t) => {
+  const fake = await fakeWatcharr();
+  t.after(fake.close);
+  config.saveConfig({ watcharr: { enabled: true, url: fake.url, username: 'bird', password: 'secret', onFinished: 'none', autoSync: false, state: { pushed: {}, applied: [] } } });
+  for (const item of await playlist.entries()) await playlist.removeItem(item.streamId);
+
+  const make = (id, title, year, tmdbId, sourceId = 'src-a') => store.createStream({
+    id, title, year, kind: 'movie', sourceId, candidate: { url: `https://cdn.example/${id}.m3u8`, kind: 'hls', meta: tmdbId ? { tmdbId } : {} },
+  });
+  const a = await make('dup-a', 'The Insider', 1999, 8427, 'src-a');
+  const b = await make('dup-b', 'The Insider', 1999, 8427, 'src-b'); // same film, second source
+  const c = await make('dup-c', 'The Insider', 1999, null, 'src-c');  // same film, no TMDB id on the stream
+
+  // vu-movie side: a new stream joins the playlist by itself, so the question
+  // is asked *before* it exists — findDuplicates is what POST /api/streams
+  // checks (409 "duplicate" unless allowDuplicate is set).
+  const items = await playlist.entries();
+  assert.deepEqual(items.find((item) => item.streamId === a.id).duplicateOf.sort(), [b.id, c.id].sort(), 'a: the other two copies');
+  assert.deepEqual(items.find((item) => item.streamId === c.id).duplicateOf.sort(), [a.id, b.id].sort(), 'no TMDB id on c: matched by title + year');
+  const byId = await playlist.findDuplicates({ title: 'Whatever the source calls it', year: 2000, kind: 'movie', tmdbId: 8427 });
+  assert.deepEqual(byId.map((hit) => hit.streamId).sort(), [a.id, b.id], 'a TMDB id finds the copies that carry it');
+  const byTitle = await playlist.findDuplicates({ title: 'the insider', year: 1999, kind: 'movie' });
+  assert.deepEqual(byTitle.map((hit) => hit.streamId).sort(), [a.id, b.id, c.id], 'title + year finds all three');
+  assert.deepEqual(await playlist.findDuplicates({ title: 'The Insider', year: 1999, kind: 'series', tmdbId: 8427, season: 1, episode: 2 }), [], 'an episode is its own title');
+  assert.deepEqual(await playlist.findDuplicates({ title: 'Collateral', year: 2004, kind: 'movie' }), []);
+  const groups = await playlist.duplicates();
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].streams.length, 3);
+
+  // Watcharr side: a preview lists the plan without touching anything.
+  const preview = await watcharr.syncNow({ reason: 'preview', dryRun: true });
+  assert.equal(preview.ok, true, preview.error);
+  assert.equal(preview.dryRun, true);
+  assert.equal(preview.pushedPlanned, 1, 'one PLANNED for one film, however many copies');
+  assert.equal(preview.actions.filter((action) => action.kind === 'push-planned').length, 1);
+  assert.equal(preview.actions.filter((action) => action.kind === 'duplicate').length, 0, 'same title + year: one local title to begin with');
+  assert.equal(fake.state.watched.length, 0, 'nothing was sent');
+  assert.equal(JSON.parse(fs.readFileSync(configFile, 'utf8')).watcharr.state.pushed['movie:8427'], undefined, 'nothing was remembered');
+  assert.equal(watcharr.status().lastPreview.reason, 'preview');
+  assert.equal(watcharr.status().lastSync?.reason !== 'preview', true, 'a preview is not a sync');
+
+  // The real pass: one entry in Watcharr, and the duplicate is reported.
+  const real = await watcharr.syncNow({ reason: 'manual' });
+  assert.equal(real.ok, true, real.error);
+  assert.equal(real.pushedPlanned, 1);
+  assert.equal(fake.state.watched.filter((w) => w.content?.tmdbId === 8427).length, 1);
+  assert.equal(watcharr.status().unmatched.length, 0, 'the id-less copy rides along with the two that carry TMDB 8427');
+
+  // A fourth copy under a slightly different title still ends up as the same
+  // Watcharr title (same TMDB id): grouped, reported, pushed once.
+  await make('dup-d', 'The Insider (Director\'s Cut)', 1999, 8427, 'src-d');
+  const grouped = await watcharr.syncNow({ reason: 'manual' });
+  assert.equal(grouped.pushedPlanned, 0, 'nothing new for Watcharr');
+  assert.equal(grouped.duplicates, 1);
+  assert.equal(watcharr.status().duplicates[0].streamIds.length, 4);
+  assert.ok(grouped.actions.some((action) => action.kind === 'duplicate'));
+  assert.equal(fake.state.watched.filter((w) => w.content?.tmdbId === 8427).length, 1);
+
+  // Watcharr answering "already on watched list" (someone added it in between) is handled, not fatal.
+  const client = new watcharr.WatcharrClient({ url: fake.url, username: 'bird', password: 'secret' });
+  const again = await client.addWatched({ tmdbId: 8427, type: 'movie', status: 'FINISHED' });
+  assert.equal(again.alreadyThere, true);
+  assert.equal(fake.state.watched.find((w) => w.content?.tmdbId === 8427).status, 'FINISHED', 'the existing entry was updated instead');
+  assert.equal(fake.state.watched.filter((w) => w.content?.tmdbId === 8427).length, 1);
+
+  // autoSync off: start() attaches nothing periodic.
+  assert.equal(watcharr.start({ immediate: false }), true);
+  assert.equal(watcharr.status().autoSync, false);
+  watcharr.stop();
+  config.saveConfig({ watcharr: { enabled: false, autoSync: true } });
+});
+
 test('sync with Watcharr unreachable reports the error and leaves the playlist alone', async () => {
   config.saveConfig({ watcharr: { enabled: true, url: 'http://127.0.0.1:9', username: 'bird', password: 'secret' } });
   const before = (await playlist.entries()).length;
@@ -233,4 +306,41 @@ test('UI: the Settings card, the Search button, the Discover tab and the History
   assert.match(app, /seen-elsewhere/);
   assert.match(hist, /\(Watcharr\)/);
   assert.match(pl, /externalTagMarkup/);
+});
+
+test('POST /api/streams answers 409 "duplicate" for a film that is already in the playlist, unless allowDuplicate', async (t) => {
+  const { createApp } = await import('../src/http/server.js');
+  const server = await new Promise((resolve) => { const instance = createApp().listen(0, '127.0.0.1', () => resolve(instance)); });
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const post = (body) => fetch(`${base}/api/streams`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+
+  const body = { title: 'Ronin', year: 1998, kind: 'movie', sourceId: 'src-a', candidate: { url: 'https://cdn.example/ronin-a.m3u8', kind: 'hls', meta: { tmdbId: 8195 } } };
+  const first = await post(body);
+  assert.equal(first.status, 200, await first.text());
+
+  const second = await post({ ...body, sourceId: 'src-b', candidate: { url: 'https://cdn.example/ronin-b.m3u8', kind: 'hls' } });
+  assert.equal(second.status, 409);
+  const answer = await second.json();
+  assert.equal(answer.code, 'duplicate');
+  assert.match(answer.error, /“Ronin \(1998\)” is already in the playlist \(source src-a\)/);
+  assert.equal(answer.duplicate.existing.length, 1);
+
+  const preview = await post({ ...body, ephemeral: true, candidate: { url: 'https://cdn.example/ronin-p.m3u8', kind: 'hls' } });
+  assert.equal(preview.status, 200, 'a preview is not a playlist item');
+
+  const forced = await post({ ...body, sourceId: 'src-b', allowDuplicate: true, candidate: { url: 'https://cdn.example/ronin-b.m3u8', kind: 'hls' } });
+  assert.equal(forced.status, 200);
+  const dupes = await (await fetch(`${base}/api/playlist/duplicates`)).json();
+  assert.equal(dupes.groups.filter((group) => group.title === 'Ronin').length, 1);
+  assert.equal(dupes.groups.find((group) => group.title === 'Ronin').streams.length, 2);
+  const items = await (await fetch(`${base}/api/playlist`)).json();
+  const ronin = (items.items || []).filter((item) => item.title === 'Ronin');
+  assert.equal(ronin.length, 2);
+  assert.equal(ronin[0].duplicateOf.length, 1);
+
+  const episode1 = await post({ title: 'The Wire S01E01', year: 2002, kind: 'series', season: 1, episode: 1, candidate: { url: 'https://cdn.example/wire-1.m3u8', kind: 'hls', meta: { tmdbId: 1438 } } });
+  const episode2 = await post({ title: 'The Wire S01E02', year: 2002, kind: 'series', season: 1, episode: 2, candidate: { url: 'https://cdn.example/wire-2.m3u8', kind: 'hls', meta: { tmdbId: 1438 } } });
+  assert.equal(episode1.status, 200);
+  assert.equal(episode2.status, 200, 'episodes of one show are different titles');
 });

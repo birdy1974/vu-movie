@@ -218,6 +218,18 @@ const VMHistory = (() => {
     }));
     $('#hist-filter')?.addEventListener('input', (event) => { filter = event.target.value || ''; render(); });
     $('#btn-hist-refresh')?.addEventListener('click', () => refresh({ silent: false }).then(() => toast('History reloaded', 'ok', 2000)));
+    $('#btn-hist-watcharr-sync')?.addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const data = await api('/api/watcharr/sync', { method: 'POST', body: {}, silent: true });
+        const s = data.summary || {};
+        toast(`Watcharr synced: ${s.pulled} pulled, ${s.pushedFinished} finished + ${s.pushedPlanned} planned pushed${s.applied ? `, ${s.applied} playlist item(s) updated` : ''}`, 'ok', 8000);
+        await refresh();
+      } catch (error) {
+        toast(`Watcharr sync failed: ${error?.data?.summary?.error || error.message}`, 'err', 10000);
+      } finally { button.disabled = false; }
+    });
     $('#hist-rows')?.addEventListener('click', (event) => { onClick(event).catch((error) => toast(error.message, 'err')); });
   }
 

@@ -72,6 +72,8 @@ export function settings() {
     username: String(cfg.username || '').trim(),
     password: String(cfg.password || ''),
     syncIntervalMinutes: Math.max(0, Number(cfg.syncIntervalMinutes) || 0),
+    /** false = manual only: no startup, interval or event-driven sync — just "sync now". */
+    autoSync: cfg.autoSync !== false,
     pushFinished: cfg.pushFinished !== false,
     pushPlanned: cfg.pushPlanned !== false,
     pullHide: cfg.pullHide !== false,
@@ -153,16 +155,31 @@ export class WatcharrClient {
     return list.map(normaliseRemote).filter(Boolean);
   }
 
-  addWatched({ tmdbId, type = 'movie', status = 'PLANNED', watchedDate = null }) {
+  /**
+   * Add a title. Watcharr keeps one entry per TMDB id and type per user, so
+   * a second add of the same film can never create a duplicate: it either
+   * restores a soft-deleted entry or answers "already on watched list". The
+   * latter is turned into the existing entry (re-read from the list) so the
+   * caller can update it instead of failing.
+   */
+  async addWatched({ tmdbId, type = 'movie', status = 'PLANNED', watchedDate = null }) {
     const contentType = type === 'series' || type === 'tv' ? 'tv' : 'movie';
-    return this.request('POST', '/watched', {
-      contentType,
-      tmdbId: Number(tmdbId),
-      // Older Watcharr versions read `contentId`; sending both is harmless.
-      contentId: Number(tmdbId),
-      status,
-      ...(watchedDate ? { watchedDate } : {}),
-    });
+    try {
+      return await this.request('POST', '/watched', {
+        contentType,
+        tmdbId: Number(tmdbId),
+        // Older Watcharr versions read `contentId`; sending both is harmless.
+        contentId: Number(tmdbId),
+        status,
+        ...(watchedDate ? { watchedDate } : {}),
+      });
+    } catch (err) {
+      if (!/already/i.test(String(err?.message || '')) || !(err.status >= 400 && err.status < 500)) throw err;
+      const existing = (await this.listWatched()).find((entry) => entry.type === (contentType === 'tv' ? 'series' : 'movie') && String(entry.tmdbId) === String(tmdbId));
+      if (!existing) throw err;
+      if (existing.status !== status) await this.updateWatched(existing.id, { status });
+      return { ...existing, status, alreadyThere: true };
+    }
   }
 
   updateWatched(id, { status }) {
@@ -237,7 +254,9 @@ let eventTimer = null;
 let syncing = null;
 let remote = { at: null, entries: new Map() }; // key "type:tmdbId" → normalised entry
 let lastSync = null;
+let lastPreview = null;
 let unmatched = [];
+let duplicates = []; // local titles that share one TMDB id (two streams of one film)
 let listenersAttached = false;
 
 function clientFor(cfg = settings()) {
@@ -291,6 +310,7 @@ export function status() {
     url: cfg.url,
     username: cfg.username,
     syncIntervalMinutes: cfg.syncIntervalMinutes,
+    autoSync: cfg.autoSync,
     pushFinished: cfg.pushFinished,
     pushPlanned: cfg.pushPlanned,
     pullHide: cfg.pullHide,
@@ -299,7 +319,9 @@ export function status() {
     syncing: Boolean(syncing),
     remote: { fetchedAt: remote.at, total: remote.entries.size, counts },
     lastSync,
+    lastPreview,
     unmatched,
+    duplicates,
   };
 }
 
@@ -343,18 +365,69 @@ async function localTitles() {
  * One full round trip. Never throws: the outcome is in `lastSync` and the log.
  * Concurrent calls share the running sync.
  */
-export function syncNow({ reason = 'manual' } = {}) {
+/**
+ * Run (or, with `dryRun`, only plan) one two-way pass. One at a time: a
+ * second caller gets the running pass. The summary lists every action as
+ * `{ kind, title, year, type, tmdbId, via?, what?, why? }` — the preview the
+ * Settings card shows before "apply".
+ */
+export function syncNow({ reason = 'manual', dryRun = false } = {}) {
   if (syncing) return syncing;
-  syncing = runSync(reason).finally(() => { syncing = null; });
+  syncing = runSync(reason, { dryRun }).finally(() => { syncing = null; });
   return syncing;
 }
 
-async function runSync(reason) {
+/**
+ * Local titles grouped by what they are in Watcharr: two playlist streams of
+ * one film (two sources, two qualities) are one title there, so they are
+ * merged before anything is pushed — one add, one FINISHED, one removal rule.
+ */
+async function groupedTitles() {
+  const groups = new Map();
+  const missing = [];
+  const seenTwice = [];
+  for (const title of await localTitles()) {
+    const tmdbId = await resolveTmdbId(title);
+    if (!tmdbId) {
+      if (title.inPlaylist || title.watch?.seen) missing.push({ title: title.title, year: title.year, kind: title.kind, streamId: title.streamIds[0] || null });
+      continue;
+    }
+    const key = remoteKey(title.kind, tmdbId);
+    const current = groups.get(key);
+    if (!current) { groups.set(key, { ...title, tmdbId, key, members: [title] }); continue; }
+    // Merge: in the playlist if any copy is, the furthest play wins, every stream id kept.
+    const merged = {
+      ...current,
+      members: [...current.members, title],
+      streamIds: [...new Set([...current.streamIds, ...title.streamIds])],
+      inPlaylist: current.inPlaylist || title.inPlaylist,
+      enabled: current.enabled || title.enabled,
+      imdbId: current.imdbId || title.imdbId || null,
+      watch: pickWatch(current.watch, title.watch),
+    };
+    groups.set(key, merged);
+    if (current.inPlaylist && title.inPlaylist) seenTwice.push(merged);
+  }
+  return { titles: [...groups.values()], missing, seenTwice };
+}
+
+const pickWatch = (a, b) => {
+  if (!a) return b || null;
+  if (!b) return a;
+  if (Boolean(a.seen) !== Boolean(b.seen)) return a.seen ? a : b;
+  return (Number(a.percent) || 0) >= (Number(b.percent) || 0) ? a : b;
+};
+
+async function runSync(reason, { dryRun = false } = {}) {
   const cfg = settings();
   const started = Date.now();
-  const summary = { at: new Date(started).toISOString(), reason, ok: false, pulled: 0, pushedFinished: 0, pushedPlanned: 0, applied: 0, unmatched: 0, skipped: 0, error: null };
-  if (!cfg.enabled) { summary.error = 'Watcharr sync is disabled'; lastSync = summary; return summary; }
-  if (!cfg.configured) { summary.error = 'Watcharr URL, username or password is missing'; lastSync = summary; return summary; }
+  const summary = { at: new Date(started).toISOString(), reason, dryRun, ok: false, pulled: 0, pushedFinished: 0, pushedPlanned: 0, applied: 0, unmatched: 0, skipped: 0, duplicates: 0, error: null, actions: [] };
+  const note = (kind, title, extra = {}) => {
+    if (summary.actions.length < 500) summary.actions.push({ kind, title: title.title, year: title.year || null, type: title.kind, tmdbId: title.tmdbId || null, streamIds: title.streamIds || [], ...extra });
+  };
+  const finish = () => { if (dryRun) lastPreview = summary; else lastSync = summary; return summary; };
+  if (!cfg.enabled && !dryRun) { summary.error = 'Watcharr sync is disabled'; return finish(); }
+  if (!cfg.configured) { summary.error = 'Watcharr URL, username or password is missing'; return finish(); }
   const api = clientFor(cfg);
   try {
     // 1. Pull the whole list — it is also the lookup table for the push.
@@ -363,17 +436,12 @@ async function runSync(reason) {
     summary.pulled = list.length;
 
     const state = persistedState();
-    const titles = await localTitles();
-    const missing = [];
+    const { titles, missing, seenTwice } = await groupedTitles();
     let stateDirty = false;
+    for (const twice of seenTwice) note('duplicate', twice, { why: `${twice.streamIds.length} playlist items are the same title — Watcharr gets it once` });
 
     for (const title of titles) {
-      const tmdbId = await resolveTmdbId(title);
-      if (!tmdbId) {
-        if (title.inPlaylist || title.watch?.seen) missing.push({ title: title.title, year: title.year, kind: title.kind, streamId: title.streamIds[0] || null });
-        continue;
-      }
-      const key = remoteKey(title.kind, tmdbId);
+      const { tmdbId, key } = title;
       const entry = remote.entries.get(key);
       const pushed = state.pushed[key] || null;
 
@@ -391,30 +459,36 @@ async function runSync(reason) {
       if (cfg.pushFinished && title.watch?.seen && pushed?.status !== 'FINISHED') {
         const watchedDate = title.watch.lastPlayedAt || new Date().toISOString();
         if (!entry) {
-          remember(await api.addWatched({ tmdbId, type: title.kind, status: 'FINISHED', watchedDate }), 'FINISHED', watchedDate);
+          note('push-finished', title, { via: 'add', watchedDate });
+          if (!dryRun) remember(await api.addWatched({ tmdbId, type: title.kind, status: 'FINISHED', watchedDate }), 'FINISHED', watchedDate);
           summary.pushedFinished += 1;
         } else if (entry.status !== 'FINISHED') {
           // A human set DROPPED/HOLD *after* the last play: their call stands.
           const humanLater = ['DROPPED', 'HOLD'].includes(entry.status)
             && entry.updatedAt && String(entry.updatedAt) > String(watchedDate);
-          if (humanLater) summary.skipped += 1;
+          if (humanLater) { summary.skipped += 1; note('skip', title, { why: `${entry.status} in Watcharr after the last play here (${String(entry.updatedAt).slice(0, 10)})` }); }
           else {
-            await api.updateWatched(entry.id, { status: 'FINISHED' });
-            entry.status = 'FINISHED';
-            entry.updatedAt = new Date().toISOString();
+            note('push-finished', title, { via: 'update', from: entry.status, watchedDate });
+            if (!dryRun) {
+              await api.updateWatched(entry.id, { status: 'FINISHED' });
+              entry.status = 'FINISHED';
+              entry.updatedAt = new Date().toISOString();
+            }
             summary.pushedFinished += 1;
           }
         }
-        state.pushed[key] = { status: 'FINISHED', at: new Date().toISOString() };
-        stateDirty = true;
+        if (!dryRun) { state.pushed[key] = { status: 'FINISHED', at: new Date().toISOString() }; stateDirty = true; }
       }
 
       // 3. vu-movie → Watcharr: PLANNED for playlist items Watcharr does not know.
       if (cfg.pushPlanned && title.inPlaylist && !entry && !pushed && !title.watch?.seen) {
         const now = new Date().toISOString();
-        remember(await api.addWatched({ tmdbId, type: title.kind, status: 'PLANNED' }), 'PLANNED', now);
-        state.pushed[key] = { status: 'PLANNED', at: now };
-        stateDirty = true;
+        note('push-planned', title, { via: 'add' });
+        if (!dryRun) {
+          remember(await api.addWatched({ tmdbId, type: title.kind, status: 'PLANNED' }), 'PLANNED', now);
+          state.pushed[key] = { status: 'PLANNED', at: now };
+          stateDirty = true;
+        }
         summary.pushedPlanned += 1;
       }
 
@@ -422,30 +496,37 @@ async function runSync(reason) {
       //    one vu-movie itself just reported, so a film watched on the box
       //    leaves the list in the same pass.
       const nowRemote = remote.entries.get(key);
-      if (cfg.onFinished !== 'none' && title.inPlaylist && nowRemote?.status === 'FINISHED' && !state.applied.includes(key)) {
-        const playlist = await import('../playlist/index.js');
-        for (const streamId of title.streamIds) {
-          if (cfg.onFinished === 'remove') await playlist.removeItem(streamId, { reason: 'watched' });
-          else if (title.enabled !== false) await playlist.updateItem(streamId, { enabled: false });
+      const willBeFinished = nowRemote?.status === 'FINISHED' || (dryRun && summary.actions.some((a) => a.kind === 'push-finished' && a.tmdbId === tmdbId && a.type === title.kind));
+      if (cfg.onFinished !== 'none' && title.inPlaylist && willBeFinished && !state.applied.includes(key)) {
+        note('apply', title, { what: cfg.onFinished });
+        if (!dryRun) {
+          const playlist = await import('../playlist/index.js');
+          for (const streamId of title.streamIds) {
+            if (cfg.onFinished === 'remove') await playlist.removeItem(streamId, { reason: 'watched' });
+            else if (title.enabled !== false) await playlist.updateItem(streamId, { enabled: false });
+          }
+          log.info('watcharr', `"${title.title}" is FINISHED in Watcharr — playlist item ${cfg.onFinished === 'remove' ? 'removed' : 'disabled'}`);
+          state.applied.push(key);
+          stateDirty = true;
         }
-        log.info('watcharr', `"${title.title}" is FINISHED in Watcharr — playlist item ${cfg.onFinished === 'remove' ? 'removed' : 'disabled'}`);
-        state.applied.push(key);
-        stateDirty = true;
         summary.applied += 1;
       }
     }
 
     if (stateDirty) saveState(state);
     unmatched = missing;
+    duplicates = seenTwice.map((twice) => ({ title: twice.title, year: twice.year, kind: twice.kind, tmdbId: twice.tmdbId, streamIds: twice.streamIds }));
     summary.unmatched = missing.length;
+    summary.duplicates = duplicates.length;
+    for (const miss of missing) note('unmatched', miss, { why: 'no TMDB id — not synced' });
     summary.ok = true;
   } catch (err) {
     summary.error = errorText(err);
-    log.warn('watcharr', `sync failed (${reason})`, { error: summary.error, url: cfg.url });
+    if (!dryRun) log.warn('watcharr', `sync failed (${reason})`, { error: summary.error, url: cfg.url });
   }
   summary.durationMs = Date.now() - started;
-  lastSync = summary;
-  if (summary.ok) {
+  finish();
+  if (summary.ok && !dryRun) {
     log.info('watcharr', `sync done (${reason})`, {
       pulled: summary.pulled, pushedFinished: summary.pushedFinished, pushedPlanned: summary.pushedPlanned,
       applied: summary.applied, unmatched: summary.unmatched, skipped: summary.skipped, ms: summary.durationMs,
@@ -472,7 +553,8 @@ export async function testConnection({ url, username, password } = {}) {
 /* ------------------------------------------------------------------ scheduling */
 
 function scheduleEventSync(reason) {
-  if (!settings().enabled) return;
+  const cfg = settings();
+  if (!cfg.enabled || !cfg.autoSync) return;
   clearTimeout(eventTimer);
   eventTimer = setTimeout(() => { syncNow({ reason }).catch(() => {}); }, EVENT_DEBOUNCE_MS);
   eventTimer.unref?.();
@@ -494,6 +576,7 @@ export function start({ immediate = true } = {}) {
   const cfg = settings();
   client = null; // credentials may have changed
   if (!cfg.enabled) return false;
+  if (!cfg.autoSync) return true; // manual only: "sync now" in Settings / History
   if (cfg.syncIntervalMinutes > 0) {
     timer = setInterval(() => { syncNow({ reason: 'interval' }).catch(() => {}); }, cfg.syncIntervalMinutes * 60000);
     timer.unref?.();

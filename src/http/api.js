@@ -833,6 +833,23 @@ router.post('/streams', wrap(async (req, res) => {
   // stream that is never listed (no playlist row, no .m3u, no bouquet) and is
   // deleted when the preview closes, so it gets no subtitle or bouquet chores.
   const ephemeral = body.ephemeral === true;
+  // A film that is already in the playlist through another stream: say so
+  // (409) and let the UI ask, unless the caller already said "a second copy
+  // is wanted". Previews are not playlist items and skip the question.
+  if (!ephemeral && body.allowDuplicate !== true) {
+    const existing = await playlist.findDuplicates({
+      title: body.title, year: body.year, kind: body.kind || 'movie',
+      tmdbId: body.candidate?.meta?.tmdbId || body.tmdbId || null, season: body.season, episode: body.episode,
+    });
+    if (existing.length) {
+      const first = existing[0];
+      return res.status(409).json({
+        ok: false, code: 'duplicate',
+        error: `“${first.title}${first.year ? ` (${first.year})` : ''}” is already in the playlist${first.sourceId ? ` (source ${first.sourceId})` : ''}`,
+        duplicate: { existing },
+      });
+    }
+  }
   const stream = await store.createStream({
     title: body.title, year: body.year, kind: body.kind || 'movie', poster: artwork?.url || null,
     posterReferer: artwork?.referer || '',
@@ -1519,8 +1536,10 @@ router.get('/metadata/status', wrap(async (req, res) => {
 
 /** Watcharr two-way sync: status, manual sync, connection test (see integrations/watcharr.js). */
 router.get('/watcharr/status', wrap(async (_req, res) => res.json({ ok: true, ...watcharr.status() })));
-router.post('/watcharr/sync', wrap(async (_req, res) => {
-  const summary = await watcharr.syncNow({ reason: 'manual' });
+/** Body `{ dryRun: true }` only plans: the actions a sync would take, nothing is changed anywhere. */
+router.post('/watcharr/sync', wrap(async (req, res) => {
+  const dryRun = req.body?.dryRun === true || req.query.dryRun === 'true';
+  const summary = await watcharr.syncNow({ reason: dryRun ? 'preview' : 'manual', dryRun });
   res.status(summary.ok ? 200 : 502).json({ ok: summary.ok, summary, status: watcharr.status() });
 }));
 router.post('/watcharr/test', wrap(async (req, res) => {

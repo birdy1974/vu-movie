@@ -147,6 +147,8 @@ function publicItem(entry, baseUrl) {
     watch: entry.watch || null,
     // What Watcharr says ({ source:'watcharr', status, at }) when the sync is on.
     external: entry.external || null,
+    // Other playlist items that are the same title (two sources of one film).
+    duplicateOf: entry.duplicateOf || [],
     subtitlePath: stream.profile?.subtitlePath || '',
     subtitleLanguageStored: stream.profile?.subtitleLanguage || '',
     subtitleSource: stream.profile?.subtitlePath ? stream.profile?.subtitleSource || null : null,
@@ -553,9 +555,17 @@ router.post('/items/:id/prepare', wrap(async (req, res) => {
   return res.status(202).json({ ok: true, ...outcome });
 }));
 
+/** Titles that are in the playlist more than once (two sources of one film). */
+router.get('/duplicates', wrap(async (_req, res) => {
+  const groups = await playlist.duplicates();
+  res.json({ ok: true, groups, count: groups.length });
+}));
+
 router.post('/items', wrap(async (req, res) => {
   const streamIds = req.body?.streamIds || req.body?.streamId;
-  const { added } = await playlist.addItems(streamIds, { enabled: req.body?.enabled !== false });
+  const { added, duplicates, skipped } = await playlist.addItems(streamIds, {
+    enabled: req.body?.enabled !== false, skipDuplicates: req.body?.skipDuplicates === true,
+  });
   log.info('playlist', `added ${added} stream(s) to the playlist`);
   // A title that was just put on the playlist is a title somebody is about
   // to watch: prove its link now (a no-op for a just-resolved candidate,
@@ -565,7 +575,7 @@ router.post('/items', wrap(async (req, res) => {
     if (ids.length) kickPlaylistPrewarm({ reason: 'playlist-add', streamIds: ids });
   }
   const baseUrl = baseUrlFrom(req);
-  res.json({ ok: true, added, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), ...storageMeta() });
+  res.json({ ok: true, added, duplicates, skipped, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), ...storageMeta() });
 }));
 
 router.patch('/items/:id', wrap(async (req, res) => {

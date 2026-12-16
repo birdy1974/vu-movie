@@ -224,16 +224,31 @@ permissions, Container Manager project import, firewall, where the data lives).
   Watcharr**, applied once per title, the removal shows as *finished
   (Watcharr)*); and what is PLANNED there is the **☑ Watcharr watchlist** button
   in Search (and a tab of the Discover dialog) — click a title to search the
-  sources for it. A sync runs 3 s after start, every *N* minutes (0 = timer
-  off), a few seconds after a title is seen or added, and on **↻ sync now**;
-  the card shows the last result and the titles it could not match. Matching
+  sources for it. With **Sync automatically** on, a pass runs 3 s after
+  start, every *N* minutes (0 = timer off) and a few seconds after a title is
+  seen or added; off means *manual only*. Either way **👁 preview** lists what
+  a pass would do (FINISHED/PLANNED pushes, playlist items to disable/remove,
+  what is skipped and why) without changing anything, **↻ sync now** runs it
+  (also **⇄ sync Watcharr** on the History tab), and the card shows the last
+  result and the titles it could not match. *No duplicates, either side:*
+  Watcharr keeps one entry per TMDB id, and vu-movie groups its playlist by
+  title before pushing — two streams of one film (two sources, two
+  qualities) are one FINISHED/PLANNED there, and an "already on watched
+  list" answer is turned into an update, never an error. In vu-movie itself,
+  adding a film that is already in the playlist through another stream asks
+  first (the server answers 409 unless `allowDuplicate` is set; previews are
+  exempt); a second copy you do want is tagged *duplicate ×2* on the
+  Playlist tab, counted in the summary line and listed by `GET
+  /api/playlist/duplicates`. Same title + year, or the same TMDB id, counts
+  as the same film; an episode (season + episode) is its own title. Matching
   is by TMDB id: a title that came from a source without one is looked up by
   title and year with the TMDB key from Metadata (an exact, unambiguous hit
   only), and stays on the *not matched* list otherwise. Movies and whole
   series (Watcharr's `tv`, status only); per-episode progress is not synced
-  yet. `GET /api/watcharr/status`, `POST /api/watcharr/sync`, `POST
-  /api/watcharr/test`, `GET /api/discovery/watchlist`; env `WATCHARR_ENABLED`,
-  `WATCHARR_URL`, `WATCHARR_USERNAME`, `WATCHARR_PASSWORD` seed the settings.
+  yet. `GET /api/watcharr/status`, `POST /api/watcharr/sync` (`{ dryRun:
+  true }` = preview), `POST /api/watcharr/test`, `GET
+  /api/discovery/watchlist`; env `WATCHARR_ENABLED`, `WATCHARR_URL`,
+  `WATCHARR_USERNAME`, `WATCHARR_PASSWORD` seed the settings.
 
 ### One stream for VLC
 * `http://<nas>:8080/s/<token>/<title>.ts` — a single continuous MPEG-TS.

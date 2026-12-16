@@ -415,6 +415,8 @@ export const DEFAULTS = {
     username: process.env.WATCHARR_USERNAME || '',
     password: process.env.WATCHARR_PASSWORD || '',
     syncIntervalMinutes: 15,
+    /** false = only "sync now" (no startup/interval/event sync). */
+    autoSync: true,
     /** Seen here (play head ≥ playlist.watchedPercent) → FINISHED there. */
     pushFinished: true,
     /** Added to the playlist → PLANNED there (when Watcharr does not know the title). */
