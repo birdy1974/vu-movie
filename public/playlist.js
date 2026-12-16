@@ -565,6 +565,26 @@ const VMPlaylist = (() => {
    * title (play head vs length, measured on the relay — see
    * playlist/history.js). Nothing until the title has been played once.
    */
+  /** "duplicate ×2" when other playlist items are the same title (another source or quality). */
+  function duplicateTagMarkup(item) {
+    const others = item.duplicateOf || [];
+    if (!others.length) return '';
+    const names = others.map((id) => { const other = itemFor(id); return other ? `${other.title}${other.sourceId ? ` (${other.sourceId})` : ''}` : id; });
+    return `<span title="${escapeHtml(`the same title is also in the playlist as: ${names.join(', ')} — keep the copy you want and remove the other${others.length > 1 ? 's' : ''}`)}">${tag(`duplicate ×${others.length + 1}`, 'warn')}</span>`;
+  }
+
+  /** "seen (Watcharr)" when the synced Watcharr has the title as FINISHED; "planned (Watcharr)" etc. otherwise. */
+  function externalTagMarkup(external) {
+    if (!external?.status) return '';
+    const status = String(external.status).toLowerCase();
+    const word = { finished: '✓ seen', planned: 'planned', watching: 'watching', dropped: 'dropped', hold: 'on hold' }[status] || status;
+    const cls = status === 'finished' ? 'ok' : status === 'planned' ? 'info' : status === 'dropped' ? 'warn' : '';
+    const when = external.at ? ` · ${String(external.at).slice(0, 10)}` : '';
+    // A series row: "seen" is about this episode, "watching"/"planned" about the show.
+    const scope = external.scope === 'episode' && external.season ? ` S${String(external.season).padStart(2, '0')}E${String(external.episode || 0).padStart(2, '0')}` : external.scope === 'show' ? ' show' : '';
+    return `<span title="${escapeHtml(`status in Watcharr${scope}: ${external.status}${when}`)}">${tag(`${word}${scope} (Watcharr)`, cls)}</span>`;
+  }
+
   function watchTagMarkup(watch) {
     if (!watch || !watch.plays) return '';
     const mins = Math.round((watch.playheadSec || 0) / 60);
@@ -590,7 +610,7 @@ const VMPlaylist = (() => {
       : tag('no subtitle');
     const templateTag = item.hasTemplate ? tag(templateLabel(item), 'alt') : tag(templateLabel(item));
     const session = item.session ? tag(`${item.session.clients || 0} client(s)`, 'info') : '';
-    const watch = watchTagMarkup(item.watch);
+    const watch = watchTagMarkup(item.watch) + externalTagMarkup(item.external) + duplicateTagMarkup(item);
     const health = healthOf(item.streamId);
     const broken = ['dead', 'expired'].includes(health?.state)
       || readinessOf(item.streamId)?.state === 'failed';
@@ -632,7 +652,8 @@ const VMPlaylist = (() => {
     const summary = state.playlist.summary || {};
     const summaryEl = $('#list-summary');
     if (summaryEl) {
-      summaryEl.textContent = `${summary.enabled ?? 0} of ${summary.total ?? list.length} enabled · ${summary.withTemplate ?? 0} with template · ${summary.withSubtitle ?? 0} with subtitle`;
+      const twice = list.filter((item) => (item.duplicateOf || []).length).length;
+      summaryEl.textContent = `${summary.enabled ?? 0} of ${summary.total ?? list.length} enabled · ${summary.withTemplate ?? 0} with template · ${summary.withSubtitle ?? 0} with subtitle${twice ? ` · ${twice} items are copies of another title` : ''}`;
     }
     const hint = $('#list-hint');
     if (hint) {

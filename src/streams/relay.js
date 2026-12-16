@@ -467,6 +467,8 @@ export function recordPlayEnd(session, reason) {
       kind: session.stream?.kind,
       tmdbId: session.stream?.tmdbId || session.stream?.payload?.meta?.tmdbId,
       imdbId: session.stream?.imdbId || session.stream?.payload?.meta?.imdbId,
+      season: session.stream?.season || session.stream?.upstream?.season || null,
+      episode: session.stream?.episode || session.stream?.upstream?.episode || null,
       startedAt: new Date(session.startedAt).toISOString(),
       endedAt: new Date().toISOString(),
       playheadSec: playheadSeconds(session),

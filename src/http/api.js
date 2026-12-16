@@ -42,6 +42,7 @@ import { ensureStreamPlot, rememberEnrichedPlot } from '../metadata/plots.js';
 import * as discovery from '../metadata/discovery.js';
 import * as playlist from '../playlist/index.js';
 import { partitionKnown } from '../playlist/history.js';
+import * as watcharr from '../integrations/watcharr.js';
 import { reconfigurePlaylistMaintenance, kickPlaylistPrewarm } from '../playlist/maintenance.js';
 import { ensureStreamReady, prewarmStream, markStreamVerified } from '../streams/recovery.js';
 import { getReadiness } from '../streams/readiness.js';
@@ -325,6 +326,7 @@ router.put('/config', wrap(async (req, res) => {
   if (patch.app?.logLevel) setLogLevel(patch.app.logLevel);
   if (patch.enigma2) enigma2.resetStatusCache();
   if (patch.playlist) reconfigurePlaylistMaintenance();
+  if (patch.watcharr) watcharr.reconfigure();
   res.json({ ok: true, config: publicConfig(), changed: Object.keys(patch) });
 }));
 
@@ -745,10 +747,30 @@ router.get('/find/series', wrap(async (req, res) => {
       signal: request.signal,
     });
     if (request.signal.aborted) return;
-    res.json({ ok: true, ...outcome });
+    // What Watcharr says about the show: which episodes are FINISHED there and
+    // the next one to look for — the picker pre-selects from there.
+    let progress = null;
+    try {
+      progress = await watcharr.seriesProgress({
+        title: req.query.title ? String(req.query.title) : '', year: req.query.year ? Number(req.query.year) : null,
+        tmdbId: outcome.tmdbId || (req.query.tmdbId ? String(req.query.tmdbId) : null),
+      });
+    } catch { progress = null; }
+    const seen = progress ? await watcharr.finishedEpisodes(progress.tmdbId) : [];
+    res.json({ ok: true, ...outcome, ...(progress ? { watcharr: { ...progress, seen } } : {}) });
   } finally {
     request.dispose();
   }
+}));
+
+/** Where a show stands in Watcharr (status, finished count, next episode), by tmdbId or title + year. */
+router.get('/watcharr/series', wrap(async (req, res) => {
+  const progress = await watcharr.seriesProgress({
+    title: req.query.title ? String(req.query.title) : '', year: req.query.year ? Number(req.query.year) : null,
+    tmdbId: req.query.tmdbId ? String(req.query.tmdbId) : null,
+  });
+  if (!progress) return res.json({ ok: true, known: false });
+  res.json({ ok: true, known: true, ...progress, seen: await watcharr.finishedEpisodes(progress.tmdbId) });
 }));
 
 router.post('/find/resolve', wrap(async (req, res) => {
@@ -831,6 +853,23 @@ router.post('/streams', wrap(async (req, res) => {
   // stream that is never listed (no playlist row, no .m3u, no bouquet) and is
   // deleted when the preview closes, so it gets no subtitle or bouquet chores.
   const ephemeral = body.ephemeral === true;
+  // A film that is already in the playlist through another stream: say so
+  // (409) and let the UI ask, unless the caller already said "a second copy
+  // is wanted". Previews are not playlist items and skip the question.
+  if (!ephemeral && body.allowDuplicate !== true) {
+    const existing = await playlist.findDuplicates({
+      title: body.title, year: body.year, kind: body.kind || 'movie',
+      tmdbId: body.candidate?.meta?.tmdbId || body.tmdbId || null, season: body.season, episode: body.episode,
+    });
+    if (existing.length) {
+      const first = existing[0];
+      return res.status(409).json({
+        ok: false, code: 'duplicate',
+        error: `“${first.title}${first.year ? ` (${first.year})` : ''}” is already in the playlist${first.sourceId ? ` (source ${first.sourceId})` : ''}`,
+        duplicate: { existing },
+      });
+    }
+  }
   const stream = await store.createStream({
     title: body.title, year: body.year, kind: body.kind || 'movie', poster: artwork?.url || null,
     posterReferer: artwork?.referer || '',
@@ -1515,10 +1554,24 @@ router.get('/metadata/status', wrap(async (req, res) => {
   });
 }));
 
+/** Watcharr two-way sync: status, manual sync, connection test (see integrations/watcharr.js). */
+router.get('/watcharr/status', wrap(async (_req, res) => res.json({ ok: true, ...watcharr.status() })));
+/** Body `{ dryRun: true }` only plans: the actions a sync would take, nothing is changed anywhere. */
+router.post('/watcharr/sync', wrap(async (req, res) => {
+  const dryRun = req.body?.dryRun === true || req.query.dryRun === 'true';
+  const summary = await watcharr.syncNow({ reason: dryRun ? 'preview' : 'manual', dryRun });
+  res.status(summary.ok ? 200 : 502).json({ ok: summary.ok, summary, status: watcharr.status() });
+}));
+router.post('/watcharr/test', wrap(async (req, res) => {
+  const body = req.body || {};
+  const result = await watcharr.testConnection({ url: body.url, username: body.username, password: body.password });
+  res.json(result);
+}));
+
 router.get('/discovery/:list', wrap(async (req, res) => {
   const list = String(req.params.list || '').trim().toLowerCase();
-  if (!['trending', 'top10', 'for-you'].includes(list)) {
-    return res.status(404).json({ ok: false, error: 'discovery list must be trending, top10, or for-you' });
+  if (!['trending', 'top10', 'for-you', 'watchlist'].includes(list)) {
+    return res.status(404).json({ ok: false, error: 'discovery list must be trending, top10, for-you, or watchlist' });
   }
   const requestedType = String(req.query.type || 'all').trim().toLowerCase();
   const type = requestedType === 'tv' ? 'series' : requestedType;
@@ -1528,6 +1581,19 @@ router.get('/discovery/:list', wrap(async (req, res) => {
   const parsedLimit = Number(req.query.limit);
   const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(50, Math.floor(parsedLimit)) : (list === 'top10' ? 10 : 20);
   const window = req.query.window === 'day' ? 'day' : 'week';
+  if (list === 'watchlist') {
+    // PLANNED in Watcharr. Titles already in the playlist are tagged (not
+    // hidden): the point of the list is to see what is still to be added.
+    const state = watcharr.status();
+    if (!state.enabled) return res.status(503).json({ ok: false, error: 'Watcharr sync is not enabled. Turn it on in Settings → Watcharr.' });
+    if (!state.remote.fetchedAt) await watcharr.syncNow({ reason: 'watchlist' });
+    const items = watcharr.plannedTitles().filter((item) => type === 'all' || item.type === type);
+    const split = partitionKnown(items, await knownIndexFor(), { includeKnown: true });
+    return res.json({
+      ok: true, list, type, items: split.results.slice(0, limit), hidden: [], includeKnown: true,
+      fetchedAt: watcharr.status().remote.fetchedAt, total: items.length,
+    });
+  }
   let history = null;
   if (list === 'for-you') {
     history = await playlist.additionHistory();

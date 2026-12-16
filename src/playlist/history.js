@@ -23,8 +23,17 @@
  * reading/writing of config happens in playlist/index.js.
  */
 
+import { EventEmitter } from 'node:events';
 import { getConfig, saveConfig } from '../core/config.js';
 import { log, errorText } from '../core/log.js';
+
+/**
+ * 'play'  { play, summary }   a play was recorded (summary = watchSummary of the title)
+ * 'added' { additions }       titles were added to the playlist
+ * Integrations (Watcharr) listen here instead of being imported by the playlist.
+ */
+export const events = new EventEmitter();
+events.setMaxListeners(20);
 
 const MAX_REMOVALS = 2000;
 const MAX_PLAYS = 2000;
@@ -46,9 +55,41 @@ export function kindOf(value) {
   return /series|tv|show|episode/i.test(text(value)) ? 'series' : 'movie';
 }
 
-/** The identity of a title without its year: the year is matched separately (±1). */
+/**
+ * "S02E05" / "2x05" in a title → { season, episode }, or null. Fields on the
+ * record win over the title.
+ */
+export function episodeOf(entry = {}) {
+  const season = Number(entry.season);
+  const episode = Number(entry.episode);
+  if (season > 0 && episode > 0) return { season, episode };
+  const title = text(entry.title);
+  const m = /(?:^|[^a-z0-9])s(\d{1,2})\s*[ex](\d{1,3})(?![0-9])/i.exec(title)
+    || /(?:^|[^a-z0-9])(\d{1,2})x(\d{2,3})(?![0-9])/i.exec(title);
+  return m ? { season: Number(m[1]), episode: Number(m[2]) } : null;
+}
+
+/** "The Wire S01E02 - The Detail" → "The Wire": the show an episode belongs to. */
+export function showTitle(value) {
+  const title = text(value).trim();
+  const cut = title.search(/(?:^|[\s.\-–—(\[])(?:s\d{1,2}\s*[ex]\d{1,3}|\d{1,2}x\d{2,3})(?![0-9])/i);
+  const head = (cut > 0 ? title.slice(0, cut) : title).replace(/[\s.\-–—:(\[]+$/, '').trim();
+  return head || title;
+}
+
+/** "S01E02" */
+export function episodeLabel(season, episode) {
+  return `S${String(Number(season) || 0).padStart(2, '0')}E${String(Number(episode) || 0).padStart(2, '0')}`;
+}
+
+/**
+ * The identity of a title without its year: the year is matched separately
+ * (±1). For a series it is the *show*: "The Wire S01E02" and "The Wire
+ * S01E03" share one key, so the show is what Search knows about.
+ */
 export function titleKey(entry = {}) {
-  return `${kindOf(entry.kind || entry.type)}|${canonicalTitle(entry.title)}`;
+  const kind = kindOf(entry.kind || entry.type);
+  return `${kind}|${canonicalTitle(kind === 'series' ? showTitle(entry.title) : entry.title)}`;
 }
 
 /* ------------------------------------------------------------------ records */
@@ -67,6 +108,8 @@ export function normaliseRemoval(event = {}) {
     sourceId: text(event.sourceId).trim() || null,
     tmdbId: text(event.tmdbId).trim() || null,
     imdbId: text(event.imdbId).trim() || null,
+    season: episodeOf(event)?.season ?? null,
+    episode: episodeOf(event)?.episode ?? null,
     addedAt: text(event.addedAt).trim() || null,
     removedAt: text(event.removedAt).trim() || new Date().toISOString(),
     reason: text(event.reason).trim() || 'removed',
@@ -87,6 +130,8 @@ export function normalisePlay(event = {}) {
     kind: kindOf(event.kind),
     tmdbId: text(event.tmdbId).trim() || null,
     imdbId: text(event.imdbId).trim() || null,
+    season: episodeOf(event)?.season ?? null,
+    episode: episodeOf(event)?.episode ?? null,
     startedAt: text(event.startedAt).trim() || null,
     endedAt: text(event.endedAt).trim() || new Date().toISOString(),
     playheadSec: Math.round(playheadSec),
@@ -143,10 +188,18 @@ export function playsFor(plays = [], entry = {}) {
   const ids = new Set([entry.streamId, ...(entry.streamIds || [])].filter(Boolean).map(String));
   const key = entry.title ? titleKey(entry) : null;
   const year = Number(entry.year) || null;
+  // For a series the key is the show: the episode has to agree as well.
+  const episode = key && kindOf(entry.kind) === 'series' ? episodeOf(entry) : null;
+  const sameEpisode = (play) => {
+    if (!episode) return true;
+    const other = episodeOf(play);
+    return Boolean(other) && other.season === episode.season && other.episode === episode.episode;
+  };
   return plays.filter((play) => {
     if (!play) return false;
     if (ids.has(String(play.streamId))) return true;
     if (!key || titleKey(play) !== key) return false;
+    if (kindOf(entry.kind) === 'series' && !sameEpisode(play)) return false;
     const playYear = Number(play.year) || null;
     return !year || !playYear || Math.abs(playYear - year) <= 1;
   });
@@ -160,7 +213,7 @@ export function playsFor(plays = [], entry = {}) {
  * Discover rails. Each entry: { state: 'in-playlist'|'removed', title, year,
  * kind, streamId, removedAt, reason, eventId, tmdbId, imdbId }.
  */
-export function buildKnownIndex({ items = [], removals = [] } = {}) {
+export function buildKnownIndex({ items = [], removals = [], external = [] } = {}) {
   const index = { byTmdb: new Map(), byImdb: new Map(), byTitle: new Map(), size: 0 };
   const add = (entry) => {
     if (!entry?.title) return;
@@ -172,21 +225,41 @@ export function buildKnownIndex({ items = [], removals = [] } = {}) {
     if (!index.byTitle.has(key)) index.byTitle.set(key, []);
     index.byTitle.get(key).push(entry);
   };
-  // Removed titles first, current items last: an item that is in the
-  // playlist *now* wins over its own earlier removal.
+  // Seen elsewhere (Watcharr) first, then removed titles, current items
+  // last: an item that is in the playlist *now* wins over everything else.
+  // Series are the exception: one removed episode says less about the show
+  // than Watcharr's progress does, so those removals go first (lowest rank).
+  const removed = (removal) => add({
+    state: 'removed', title: removal.title, year: removal.year, kind: removal.kind,
+    streamId: removal.streamId, removedAt: removal.removedAt, reason: removal.reason,
+    eventId: removal.eventId, tmdbId: removal.tmdbId, imdbId: removal.imdbId,
+    ...(removal.season != null ? { season: removal.season, episode: removal.episode ?? null } : {}),
+  });
   for (const removal of removals) {
-    if (!removal || removal.forgotten) continue;
+    if (removal && !removal.forgotten && kindOf(removal.kind) === 'series') removed(removal);
+  }
+  for (const seen of external) {
+    if (!seen?.title && !seen?.tmdbId) continue;
+    // FINISHED/DROPPED = seen elsewhere (a movie is hidden, a series tagged);
+    // a series that is WATCHING/PLANNED there is only tagged, with the next
+    // episode to look for.
+    const seenStatus = ['FINISHED', 'DROPPED'].includes(String(seen.status || '').toUpperCase());
     add({
-      state: 'removed', title: removal.title, year: removal.year, kind: removal.kind,
-      streamId: removal.streamId, removedAt: removal.removedAt, reason: removal.reason,
-      eventId: removal.eventId, tmdbId: removal.tmdbId, imdbId: removal.imdbId,
+      state: seenStatus ? 'seen-elsewhere' : 'tracked-elsewhere', title: seen.title || `tmdb:${seen.tmdbId}`, year: seen.year, kind: seen.kind,
+      streamId: null, removedAt: seen.at || null, reason: `${seen.source || 'external'}:${String(seen.status || '').toLowerCase()}`,
+      eventId: null, tmdbId: seen.tmdbId, imdbId: seen.imdbId, source: seen.source || 'external', status: seen.status || null,
+      ...(seen.progress ? { progress: seen.progress } : {}),
     });
+  }
+  for (const removal of removals) {
+    if (removal && !removal.forgotten && kindOf(removal.kind) !== 'series') removed(removal);
   }
   for (const item of items) {
     if (!item?.title) continue;
     add({
       state: 'in-playlist', title: item.title, year: item.year, kind: item.kind,
       streamId: item.streamId, tmdbId: item.tmdbId, imdbId: item.imdbId, eventId: null,
+      ...(item.season != null ? { season: item.season, episode: item.episode ?? null } : {}),
     });
   }
   return index;
@@ -208,11 +281,14 @@ export function matchKnown(index, candidate = {}) {
   const entries = index.byTitle.get(titleKey({ title: candidate.title, kind })) || [];
   if (!entries.length) return null;
   const year = Number(candidate.year) || null;
-  // Prefer the in-playlist entry, then the closest year; a candidate or
-  // entry without a year matches on the title alone.
+  // Prefer the in-playlist entry, then (movies) a removal, then what
+  // Watcharr says; a candidate or entry without a year matches on the title
+  // alone. For a series Watcharr's progress beats one removed episode.
   const fits = entries.filter((entry) => !year || !entry.year || Math.abs(entry.year - year) <= 1);
   if (!fits.length) return null;
-  return fits.find((entry) => entry.state === 'in-playlist') || fits[fits.length - 1];
+  const rank = kind === 'series' ? ['in-playlist', 'seen-elsewhere', 'tracked-elsewhere', 'removed'] : ['in-playlist', 'removed'];
+  for (const state of rank) { const hit = fits.find((entry) => entry.state === state); if (hit) return hit; }
+  return fits[fits.length - 1];
 }
 
 /**
@@ -228,7 +304,8 @@ export function partitionKnown(results = [], index, { includeKnown = false, hide
     const annotated = known ? { ...result, known: publicKnown(known) } : result;
     // A series in the playlist is usually one episode of it: the series stays
     // visible (tagged) so the next episode can be found; a movie is hidden.
-    if (known && !includeKnown && hideKinds.includes(kindOf(result.kind || result.type))) hidden.push(annotated);
+    // "Tracked elsewhere" (WATCHING/PLANNED in Watcharr) never hides anything.
+    if (known && known.state !== 'tracked-elsewhere' && !includeKnown && hideKinds.includes(kindOf(result.kind || result.type))) hidden.push(annotated);
     else shown.push(annotated);
   }
   return { results: shown, hidden, hiddenKnown: hidden.map((r) => ({ title: r.title, year: r.year || null, ...r.known })) };
@@ -239,6 +316,9 @@ export function publicKnown(entry) {
   return {
     state: entry.state, streamId: entry.streamId || null, removedAt: entry.removedAt || null,
     reason: entry.reason || null, eventId: entry.eventId || null,
+    ...(entry.source ? { source: entry.source, status: entry.status || null } : {}),
+    ...(entry.progress ? { progress: entry.progress } : {}),
+    ...(entry.season != null ? { season: entry.season, episode: entry.episode ?? null } : {}),
   };
 }
 
@@ -306,6 +386,7 @@ export function recordPlay(event = {}) {
   const play = normalisePlay(event);
   if (!play || play.playheadSec < MIN_PLAY_SECONDS) return null;
   persist({ playHistory: appendCapped(listPlays(), play, MAX_PLAYS) }, 'the play history');
+  try { events.emit('play', { play, summary: watchStateFor(play) }); } catch { /* a listener's problem */ }
   return play;
 }
 

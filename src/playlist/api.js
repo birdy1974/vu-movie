@@ -40,6 +40,7 @@ import { publicPosterUrl } from '../http/poster-proxy.js';
 import { OUTPUT_LABELS, OUTPUT_TYPES, requestAbortSignal } from '../http/api.js';
 import * as playlist from './index.js';
 import * as history from './history.js';
+import * as watcharr from '../integrations/watcharr.js';
 import { checkStreams, summariseCheck, BROKEN_STATES } from './check.js';
 import { ensureStreamReady, prewarmStream, markStreamVerified } from '../streams/recovery.js';
 import { getReadiness } from '../streams/readiness.js';
@@ -144,6 +145,10 @@ function publicItem(entry, baseUrl) {
     // Viewing: null until the first play; `seen` once the furthest play head
     // reached playlist.watchedPercent of the length (see playlist/history.js).
     watch: entry.watch || null,
+    // What Watcharr says ({ source:'watcharr', status, at }) when the sync is on.
+    external: entry.external || null,
+    // Other playlist items that are the same title (two sources of one film).
+    duplicateOf: entry.duplicateOf || [],
     subtitlePath: stream.profile?.subtitlePath || '',
     subtitleLanguageStored: stream.profile?.subtitleLanguage || '',
     subtitleSource: stream.profile?.subtitlePath ? stream.profile?.subtitleSource || null : null,
@@ -286,7 +291,11 @@ router.get('/viewing', wrap(async (req, res) => {
   const baseUrl = baseUrlFrom(req);
   const rows = [];
   const seen = new Set();
-  const keyOf = (entry) => `${history.titleKey(entry)}|${Number(entry.year) || ''}`;
+  // One row per title — per episode for a series (the title key is the show).
+  const keyOf = (entry) => {
+    const ep = history.episodeOf(entry);
+    return `${history.titleKey(entry)}|${Number(entry.year) || ''}${ep ? `|s${ep.season}e${ep.episode}` : ''}`;
+  };
   const push = (row) => {
     if (seen.has(row.key)) return;
     seen.add(row.key);
@@ -294,15 +303,15 @@ router.get('/viewing', wrap(async (req, res) => {
   };
   for (const entry of await playlist.entries({ baseUrl })) {
     const stream = entry.stream;
-    const subject = { streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind };
+    const subject = { streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind, ...history.episodeOf(stream) };
     push({
       key: keyOf(subject), ...subject, kind: history.kindOf(stream.kind), state: 'in-playlist',
       poster: stream.poster ? publicPosterUrl(stream.poster, stream.payload?.meta?.posterReferer || '') : '',
-      addedAt: entry.addedAt || null, removal: null, watch: entry.watch || null,
+      addedAt: entry.addedAt || null, removal: null, watch: entry.watch || null, external: entry.external || null,
     });
   }
   for (const event of playlist.removalHistory()) {
-    const subject = { streamId: event.streamId, title: event.title, year: event.year, kind: event.kind };
+    const subject = { streamId: event.streamId, title: event.title, year: event.year, kind: event.kind, tmdbId: event.tmdbId, ...history.episodeOf(event) };
     // The same title removed twice keeps the newest removal (the list is newest first).
     push({
       key: keyOf(subject), ...subject, state: 'removed',
@@ -310,25 +319,40 @@ router.get('/viewing', wrap(async (req, res) => {
       addedAt: event.addedAt || null,
       removal: { eventId: event.eventId, removedAt: event.removedAt, reason: event.reason, forgotten: event.forgotten },
       watch: playlist.watchState(subject),
+      external: await watcharr.externalStateFor(subject),
     });
   }
   for (const play of history.listPlays()) {
-    const subject = { streamId: play.streamId, title: play.title, year: play.year, kind: play.kind };
+    const subject = { streamId: play.streamId, title: play.title, year: play.year, kind: play.kind, tmdbId: play.tmdbId, ...history.episodeOf(play) };
     push({
       key: keyOf(subject), ...subject, state: 'gone', poster: '', addedAt: null, removal: null,
       watch: playlist.watchState(subject),
+      external: await watcharr.externalStateFor(subject),
     });
   }
-  const watched = rows.filter((row) => row.watch);
+  // Titles Watcharr knows as seen that vu-movie never touched: their own
+  // view on the History tab, so what was seen elsewhere is one list.
+  const seenElsewhere = watcharr.seenTitles().filter((seen) => seen.title && !rows.some((row) => row.external?.watcharrId === seen.watcharrId));
+  for (const seen of seenElsewhere) {
+    const subject = { streamId: null, title: seen.title, year: seen.year, kind: seen.kind, tmdbId: seen.tmdbId };
+    push({
+      key: keyOf(subject), ...subject, state: 'watcharr', poster: '', addedAt: null, removal: null, watch: null,
+      external: { source: 'watcharr', status: seen.status, at: seen.at, watcharrId: seen.watcharrId, scope: seen.kind === 'series' ? 'show' : 'title', ...(seen.progress ? { progress: seen.progress } : {}) },
+    });
+  }
+  const local = rows.filter((row) => row.state !== 'watcharr');
+  const watched = local.filter((row) => row.watch);
   res.json({
     ok: true,
     watchedPercent: history.watchedPercent(),
+    watcharr: watcharr.settings().enabled,
     counts: {
-      titles: rows.length,
+      titles: local.length,
       seen: watched.filter((row) => row.watch.seen).length,
       played: watched.filter((row) => !row.watch.seen).length,
-      removed: rows.filter((row) => row.state === 'removed').length,
-      hidden: rows.filter((row) => row.state === 'removed' && !row.removal.forgotten).length,
+      removed: local.filter((row) => row.state === 'removed').length,
+      hidden: local.filter((row) => row.state === 'removed' && !row.removal.forgotten).length,
+      watcharr: rows.filter((row) => row.external && ['FINISHED', 'DROPPED'].includes(row.external.status)).length,
     },
     rows,
   });
@@ -535,9 +559,17 @@ router.post('/items/:id/prepare', wrap(async (req, res) => {
   return res.status(202).json({ ok: true, ...outcome });
 }));
 
+/** Titles that are in the playlist more than once (two sources of one film). */
+router.get('/duplicates', wrap(async (_req, res) => {
+  const groups = await playlist.duplicates();
+  res.json({ ok: true, groups, count: groups.length });
+}));
+
 router.post('/items', wrap(async (req, res) => {
   const streamIds = req.body?.streamIds || req.body?.streamId;
-  const { added } = await playlist.addItems(streamIds, { enabled: req.body?.enabled !== false });
+  const { added, duplicates, skipped } = await playlist.addItems(streamIds, {
+    enabled: req.body?.enabled !== false, skipDuplicates: req.body?.skipDuplicates === true,
+  });
   log.info('playlist', `added ${added} stream(s) to the playlist`);
   // A title that was just put on the playlist is a title somebody is about
   // to watch: prove its link now (a no-op for a just-resolved candidate,
@@ -547,7 +579,7 @@ router.post('/items', wrap(async (req, res) => {
     if (ids.length) kickPlaylistPrewarm({ reason: 'playlist-add', streamIds: ids });
   }
   const baseUrl = baseUrlFrom(req);
-  res.json({ ok: true, added, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), ...storageMeta() });
+  res.json({ ok: true, added, duplicates, skipped, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), ...storageMeta() });
 }));
 
 router.patch('/items/:id', wrap(async (req, res) => {

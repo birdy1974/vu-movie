@@ -147,6 +147,8 @@ pre{background:#080c13;border:1px solid var(--line);border-radius:10px;padding:1
 .ep-pill.on{border-color:var(--acc);background:rgba(14,165,233,.13);color:#fff}
 .ep-pill.loaded{box-shadow:inset 0 -2px 0 rgba(52,211,153,.55)}
 .ep-pill.busy{box-shadow:inset 0 -2px 0 rgba(56,189,248,.55)}
+.ep-pill.seen{opacity:.55;text-decoration:line-through;text-decoration-color:rgba(52,211,153,.8)}
+.ep-pill.seen.on{opacity:.9}
 .series-manual{display:grid;grid-template-columns:110px 1fr auto;gap:8px;align-items:end;margin-top:8px}
 .series-manual .field{margin:0}
 .series-picker-actions{margin-top:8px}
@@ -719,3 +721,7 @@ body[data-page="mobile"] .card:not(.pad0){padding:10px}
 .scroll-fabs .fab[disabled]{opacity:.3;cursor:default;transform:none}
 .scroll-fabs .fab:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
 @media (max-width:720px){.scroll-fabs{right:8px}.scroll-fabs .fab{width:36px;height:36px;font-size:16px}}
+
+/* Settings → Watcharr: the preview / result of a sync pass */
+.watcharr-plan td{padding:3px 8px 3px 0;border-bottom:1px solid var(--line, #26303a);vertical-align:top}
+.watcharr-plan tr:last-child td{border-bottom:0}

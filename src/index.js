@@ -26,6 +26,7 @@ import { memoryLogFields } from './core/memory.js';
 import browser from './scrapers/browser.js';
 import { loadSources } from './scrapers/registry.js';
 import { startPlaylistMaintenance, stopPlaylistMaintenance, startEphemeralSweep, stopEphemeralSweep } from './playlist/maintenance.js';
+import * as watcharr from './integrations/watcharr.js';
 
 process.env.APP_VERSION = process.env.APP_VERSION || '1.0.0';
 
@@ -117,6 +118,7 @@ async function main() {
     url: `http://<nas-ip>:${cfg.app.port}`,
   });
   startPlaylistMaintenance();
+  if (watcharr.start()) log.info('watcharr', 'two-way sync enabled', { url: watcharr.settings().url, everyMinutes: watcharr.settings().syncIntervalMinutes });
 
   // ---- graceful shutdown ----
   // Every child this process spawned must be dead before we exit. The old
@@ -139,6 +141,7 @@ async function main() {
     setTimeout(() => process.exit(0), 9000).unref();
     stopPlaylistMaintenance();
     stopEphemeralSweep();
+    watcharr.stop();
     const jobsCancelled = cancelAllJobs();
     const children = [
       ...relay.activeChildren(),

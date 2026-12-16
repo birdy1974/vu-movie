@@ -195,7 +195,8 @@ async function api(path, opts = {}) {
   if (!res.ok || data?.ok === false) {
     const message = data?.error || `HTTP ${res.status}`;
     if (!silent) toast(`${path}: ${message}`, 'err');
-    throw new Error(message);
+    // The answer travels with the error: a 409 "duplicate" carries what exists.
+    throw Object.assign(new Error(message), { status: res.status, data });
   }
   return data;
 }
@@ -371,6 +372,8 @@ const OUTPUT_TYPES = ['vlcTs', 'vlcMkv', 'm3u8', 'm3u', 'enigma2', 'direct', 'do
 
 const state = {
   health: null,
+  /* GET /api/watcharr/status — whether the Watcharr sync is on (Search button, Discover tab). */
+  watcharr: null,
   sources: [],
   selectedSources: [],
   results: [],

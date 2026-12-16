@@ -39,6 +39,7 @@ import * as exporter from '../streams/export.js';
 import * as subs from '../subtitles/index.js';
 import * as enigma2 from '../enigma2/index.js';
 import * as history from './history.js';
+import * as watcharr from '../integrations/watcharr.js';
 
 const MAX_ITEMS = 300;
 
@@ -231,6 +232,8 @@ function removalEventFor(item, { stream = null, additions = [], reason = 'remove
     sourceId: pick(stream?.sourceId, stream?.source_id, last?.sourceId),
     tmdbId: pick(stream?.tmdbId, stream?.tmdb_id, meta.tmdbId, meta.tmdb_id, last?.tmdbId),
     imdbId: pick(stream?.imdbId, stream?.imdb_id, meta.imdbId, meta.imdb_id, last?.imdbId),
+    season: pick(stream?.season, stream?.upstream?.season),
+    episode: pick(stream?.episode, stream?.upstream?.episode),
     addedAt: pick(item.addedAt, last?.addedAt),
     removedAt: new Date().toISOString(),
     reason,
@@ -295,7 +298,10 @@ async function saveItemsNow(items = [], { streamsById = null, removalReason = 'r
     additionHistory,
     ...(removals.length ? { removalHistory } : {}),
   }, 'the playlist order and addition history');
-  if (additions.length) await repo.recordPlaylistAdditions(additions);
+  if (additions.length) {
+    await repo.recordPlaylistAdditions(additions);
+    try { history.events.emit('added', { additions }); } catch { /* a listener's problem */ }
+  }
   return next;
 }
 
@@ -369,6 +375,90 @@ export async function sync({ persist = true } = {}) {
 }
 
 /** Resolve every item against the stream store, in playlist order. */
+/**
+ * The two ways a stream names its title: the TMDB id when it carries one, and
+ * always the canonical title + year (history.titleKey ignores case, accents,
+ * articles). An episode is its own title — the show's TMDB id is shared by
+ * every episode, so season/episode are part of both keys.
+ */
+export function titleKeys(stream = {}) {
+  const tmdbId = stream.tmdbId || stream.payload?.meta?.tmdbId || stream.meta?.tmdbId || stream.candidate?.meta?.tmdbId || null;
+  const se = history.kindOf(stream.kind) === 'series' ? history.episodeOf(stream) : null;
+  const episode = se ? `|s${se.season}e${se.episode}` : '';
+  const kind = history.kindOf(stream.kind);
+  return {
+    tmdb: tmdbId ? `tmdb:${kind}:${tmdbId}${episode}` : null,
+    name: `${history.titleKey({ title: stream.title, kind: stream.kind })}|${Number(stream.year) || ''}${episode}`,
+  };
+}
+
+/** Two streams are the same title when their TMDB ids agree, or — without ids on both sides — title and year do. */
+export function sameTitle(a = {}, b = {}) {
+  const x = titleKeys(a);
+  const y = titleKeys(b);
+  if (x.tmdb && y.tmdb) return x.tmdb === y.tmdb;
+  return x.name === y.name;
+}
+
+/** One stable key per title, for grouping (the TMDB key wins when there is one). */
+export function titleIdentity(stream = {}) {
+  const keys = titleKeys(stream);
+  return keys.tmdb || keys.name;
+}
+
+/**
+ * Playlist entries grouped by title: `[{ key, title, year, kind, entries }]`.
+ * A copy without a TMDB id joins the copies that have one through the name
+ * key, so "The Insider" from three sources is one group whichever of them
+ * knew its id.
+ */
+async function titleGroups() {
+  const list = await entries();
+  const byName = new Map();
+  const byTmdb = new Map();
+  const groups = [];
+  const groupOf = (entry) => {
+    const keys = titleKeys(entry.stream);
+    let group = (keys.tmdb && byTmdb.get(keys.tmdb)) || byName.get(keys.name) || null;
+    if (!group) {
+      group = { key: keys.tmdb || keys.name, title: entry.stream.title, year: entry.stream.year, kind: history.kindOf(entry.stream.kind), entries: [] };
+      groups.push(group);
+    }
+    if (keys.tmdb) byTmdb.set(keys.tmdb, group);
+    byName.set(keys.name, group);
+    return group;
+  };
+  for (const entry of list) groupOf(entry).entries.push(entry);
+  return groups;
+}
+
+/**
+ * Titles that are in the playlist more than once, as groups
+ * `{ key, title, year, kind, streams: [{ streamId, sourceId, enabled, addedAt, title }] }`.
+ */
+export async function duplicates() {
+  return (await titleGroups())
+    .filter((group) => group.entries.length > 1)
+    .map(({ entries: members, ...group }) => ({
+      ...group,
+      streams: members.map((entry) => ({ streamId: entry.streamId, sourceId: entry.stream.sourceId || entry.stream.source_id || '', enabled: entry.enabled, addedAt: entry.addedAt || null, title: entry.stream.title })),
+    }));
+}
+
+/**
+ * The playlist items that are the same title as `subject` (what a search
+ * result is about to become) — the question asked before a second copy of a
+ * film is created. Empty when the title is new.
+ */
+export async function findDuplicates(subject = {}) {
+  const hits = [];
+  for (const entry of await entries()) {
+    if (!sameTitle(subject, entry.stream)) continue;
+    hits.push({ streamId: entry.streamId, title: entry.stream.title, year: entry.stream.year, sourceId: entry.stream.sourceId || entry.stream.source_id || '', enabled: entry.enabled, addedAt: entry.addedAt || null });
+  }
+  return hits;
+}
+
 export async function entries({ baseUrl = '' } = {}) {
   const items = await sync();
   const resolved = [];
@@ -382,8 +472,33 @@ export async function entries({ baseUrl = '' } = {}) {
       urls: store.urlsFor(stream, baseUrl),
       session: session ? relay.publicSession(session) : null,
       // How far it has been played across sessions; null until the first play.
-      watch: history.watchStateFor({ streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind }),
+      watch: history.watchStateFor({ streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind, ...history.episodeOf(stream) }),
+      // What Watcharr says about it ({ source, status, at, scope }) — for an
+      // episode: that episode, else the show; null when unknown or not configured.
+      external: await watcharr.externalStateFor({
+        title: stream.title, year: stream.year, kind: stream.kind,
+        tmdbId: stream.tmdbId || stream.payload?.meta?.tmdbId || null,
+        ...history.episodeOf(stream),
+      }),
     });
+  }
+  // The *other* playlist items that are the same title (empty for a unique
+  // one): a copy with a TMDB id and one without meet through title + year.
+  const byName = new Map();
+  const byTmdb = new Map();
+  const groupIds = [];
+  for (const entry of resolved) {
+    const keys = titleKeys(entry.stream);
+    let index = (keys.tmdb && byTmdb.get(keys.tmdb)) ?? byName.get(keys.name);
+    if (index === undefined) { index = groupIds.length; groupIds.push([]); }
+    if (keys.tmdb) byTmdb.set(keys.tmdb, index);
+    byName.set(keys.name, index);
+    groupIds[index].push(entry.streamId);
+    entry.titleGroup = index;
+  }
+  for (const entry of resolved) {
+    entry.duplicateOf = groupIds[entry.titleGroup].filter((id) => id !== entry.streamId);
+    delete entry.titleGroup;
   }
   return resolved;
 }
@@ -394,25 +509,48 @@ export async function enabledStreams() {
   return list.filter((entry) => entry.enabled).map((entry) => entry.stream);
 }
 
-/** Add streams (idempotent; existing items keep their flags and position, new ones on top). */
-export async function addItems(streamIds = [], { enabled = true } = {}) {
+/**
+ * Add streams (idempotent; existing items keep their flags and position, new
+ * ones on top). A stream whose *title* is already in the playlist through
+ * another stream is reported in `duplicates` (and, with `skipDuplicates`,
+ * not added but listed in `skipped`) — the UI asks before a second copy.
+ */
+export async function addItems(streamIds = [], { enabled = true, skipDuplicates = false } = {}) {
   const wanted = (Array.isArray(streamIds) ? streamIds : [streamIds]).map((id) => text(id).trim()).filter(Boolean);
   const items = await sync();
   const known = new Set(items.map((item) => item.streamId));
+  const titles = new Map(); // title identity → the streams already carrying it
+  for (const item of items) {
+    const stream = await store.getStream(item.streamId);
+    if (stream) {
+      const key = titleIdentity(stream);
+      titles.set(key, [...(titles.get(key) || []), { streamId: stream.id, title: stream.title, year: stream.year, sourceId: stream.sourceId || '' }]);
+    }
+  }
   const newOnes = [];
   const streamsById = new Map();
+  const duplicates = [];
+  const skipped = [];
   for (const streamId of wanted) {
     const stream = await store.getStream(streamId);
     if (!stream) throw Object.assign(new Error(`stream "${streamId}" not found`), { status: 404 });
     if (known.has(streamId)) continue;
+    const key = titleIdentity(stream);
+    const existing = titles.get(key) || [];
+    if (existing.length) {
+      const note = { streamId, title: stream.title, year: stream.year, existing };
+      if (skipDuplicates) { skipped.push(note); continue; }
+      duplicates.push(note);
+    }
     newOnes.push(normaliseItem({ streamId, enabled }));
     streamsById.set(streamId, stream);
     known.add(streamId);
+    titles.set(key, [...existing, { streamId: stream.id, title: stream.title, year: stream.year, sourceId: stream.sourceId || '' }]);
   }
   const added = newOnes.length;
   const nextItems = [...newOnes, ...items];
   if (added) await saveItems(nextItems, { streamsById });
-  return { items: added ? nextItems : items, added };
+  return { items: added ? nextItems : items, added, duplicates, skipped };
 }
 
 /** Remove one item (the stream itself stays in the library; the title goes into the removal history). */
@@ -448,9 +586,10 @@ export async function knownTitles() {
       streamId: item.streamId, title, year: stream?.year ?? last?.year, kind: stream?.kind || last?.kind,
       tmdbId: stream?.tmdbId || meta.tmdbId || last?.tmdbId || null,
       imdbId: stream?.imdbId || meta.imdbId || last?.imdbId || null,
+      ...history.episodeOf({ ...(stream || {}), title }),
     });
   }
-  return history.buildKnownIndex({ items: snapshots, removals: history.listRemovals() });
+  return history.buildKnownIndex({ items: snapshots, removals: history.listRemovals(), external: watcharr.seenTitles() });
 }
 
 /** How far a playlist title has been played, from the relay's play records. */
@@ -849,7 +988,7 @@ export async function summary() {
 }
 
 export default {
-  name, token, tokenMatches, saveItems, sync, entries, enabledStreams, addItems, removeItem, additionHistory,
+  name, token, tokenMatches, saveItems, sync, entries, enabledStreams, addItems, removeItem, additionHistory, duplicates, findDuplicates, titleIdentity, titleKeys, sameTitle,
   removalHistory, knownTitles, watchState, updateItem, reorder, assignTemplate, attachSubtitle, detachSubtitle, pushSubtitle, playlistText, zapRelayUrl, bouquet, summary,
   configWritableNow,
 };

@@ -204,6 +204,68 @@ permissions, Container Manager project import, firewall, where the data lives).
   nobody reads, so a pause does not advance the play head. Not measured: the *direct upstream link* (it never
   touches the app) and the length of a movie ffprobe could not read (the row
   then says *played 93 min*, never *seen*).
+* **Watcharr two-way sync** (Settings → Watcharr). A self-hosted
+  [Watcharr](https://github.com/sbondCo/Watcharr) keeps the one watched list
+  for everything you see; vu-movie talks to it with the same login the web UI
+  uses (`POST /api/auth/`, then the whole list from `GET /api/watched`). Enter
+  the URL as the container sees it — Watcharr in another Docker stack means the
+  NAS IP and the published port, `http://192.168.1.10:3080`, not a service
+  name — plus username and password (a local Watcharr account, stored as a
+  secret), press **⇄ test connection**, tick **Enabled**, save.
+  *vu-movie → Watcharr:* a title that becomes **seen** here is marked
+  **FINISHED** there, dated with the last play (a DROPPED/HOLD you set in
+  Watcharr after that play is respected); a title added to the playlist that
+  Watcharr does not know becomes **PLANNED** — once, so deleting it in
+  Watcharr does not bring it back. *Watcharr → vu-movie:* titles FINISHED or
+  DROPPED there are hidden from Search and Discover like removed titles, tagged
+  *seen (Watcharr)* in the Playlist and History (its own **Watcharr** view
+  lists them, also the ones vu-movie never had); a playlist item FINISHED there
+  can be left alone, disabled or removed (**Playlist item FINISHED in
+  Watcharr**, applied once per title, the removal shows as *finished
+  (Watcharr)*); and what is PLANNED there is the **☑ Watcharr watchlist** button
+  in Search (and a tab of the Discover dialog) — click a title to search the
+  sources for it. With **Sync automatically** on, a pass runs 3 s after
+  start, every *N* minutes (0 = timer off) and a few seconds after a title is
+  seen or added; off means *manual only*. Either way **👁 preview** lists what
+  a pass would do (FINISHED/PLANNED pushes, playlist items to disable/remove,
+  what is skipped and why) without changing anything, **↻ sync now** runs it
+  (also **⇄ sync Watcharr** on the History tab), and the card shows the last
+  result and the titles it could not match. *No duplicates, either side:*
+  Watcharr keeps one entry per TMDB id, and vu-movie groups its playlist by
+  title before pushing — two streams of one film (two sources, two
+  qualities) are one FINISHED/PLANNED there, and an "already on watched
+  list" answer is turned into an update, never an error. In vu-movie itself,
+  adding a film that is already in the playlist through another stream asks
+  first (the server answers 409 unless `allowDuplicate` is set; previews are
+  exempt); a second copy you do want is tagged *duplicate ×2* on the
+  Playlist tab, counted in the summary line and listed by `GET
+  /api/playlist/duplicates`. Same title + year, or the same TMDB id, counts
+  as the same film; an episode (season + episode) is its own title. Matching
+  is by TMDB id: a title that came from a source without one is looked up by
+  title and year with the TMDB key from Metadata (an exact, unambiguous hit
+  only), and stays on the *not matched* list otherwise. *Series, per
+  episode:* a series stream is an episode of a show (the `season`/`episode`
+  fields, else `S01E02` / `1x02` in the title; the show is looked up as TMDB
+  `tv` with the episode code stripped). An episode seen here is ticked
+  **FINISHED** under the show in Watcharr (`POST /api/watched/episode`; the
+  show is added as WATCHING when Watcharr does not have it, PLANNED becomes
+  WATCHING), and when every episode TMDB lists is finished the show itself
+  becomes FINISHED. The other way, an episode FINISHED there — on its own,
+  through its season, or because the show is FINISHED/DROPPED — leaves the
+  playlist (same **Playlist item FINISHED in Watcharr** setting) while the
+  show stays findable: series are never hidden from Search, they are tagged
+  (*in playlist S01E03*, *seen (Watcharr)*, or *next S01E04 (Watcharr)* for
+  a show you are watching there). The **☑ Watcharr watchlist** also lists
+  the shows WATCHING there with *n of m episodes seen · next S02E01*; pick one
+  and the episode picker opens on that season with the seen episodes struck
+  out and the unseen ones selected (`GET /api/find/series` carries a
+  `watcharr` block, `GET /api/watcharr/series?title|tmdbId` answers alone).
+  Season/episode counts come from TMDB (cached a day); without a TMDB key
+  the next episode is the one after the last finished and marked *?*.
+  `GET /api/watcharr/status`, `POST /api/watcharr/sync` (`{ dryRun:
+  true }` = preview), `POST /api/watcharr/test`, `GET
+  /api/discovery/watchlist`; env `WATCHARR_ENABLED`, `WATCHARR_URL`,
+  `WATCHARR_USERNAME`, `WATCHARR_PASSWORD` seed the settings.
 
 ### One stream for VLC
 * `http://<nas>:8080/s/<token>/<title>.ts` — a single continuous MPEG-TS.
