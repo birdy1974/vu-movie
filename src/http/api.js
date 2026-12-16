@@ -1582,15 +1582,19 @@ router.get('/discovery/:list', wrap(async (req, res) => {
   const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(50, Math.floor(parsedLimit)) : (list === 'top10' ? 10 : 20);
   const window = req.query.window === 'day' ? 'day' : 'week';
   if (list === 'watchlist') {
-    // PLANNED in Watcharr. Titles already in the playlist are tagged (not
-    // hidden): the point of the list is to see what is still to be added.
+    // PLANNED (and shows WATCHING) in Watcharr. The point of the list is what
+    // is still to be added, so what is already in the playlist — or was
+    // removed from it — is hidden unless `includeKnown`; a show is "had" when
+    // an episode of it is in the playlist. Being on Watcharr's own list
+    // ("tracked elsewhere") never hides anything here, of course.
     const state = watcharr.status();
     if (!state.enabled) return res.status(503).json({ ok: false, error: 'Watcharr sync is not enabled. Turn it on in Settings → Watcharr.' });
     if (!state.remote.fetchedAt) await watcharr.syncNow({ reason: 'watchlist' });
     const items = watcharr.plannedTitles().filter((item) => type === 'all' || item.type === type);
-    const split = partitionKnown(items, await knownIndexFor(), { includeKnown: true });
+    const includeKnown = wantsKnown(req);
+    const split = partitionKnown(items, await knownIndexFor(), { includeKnown, hideKinds: ['movie', 'series'] });
     return res.json({
-      ok: true, list, type, items: split.results.slice(0, limit), hidden: [], includeKnown: true,
+      ok: true, list, type, items: split.results.slice(0, limit), hidden: split.hiddenKnown, includeKnown,
       fetchedAt: watcharr.status().remote.fetchedAt, total: items.length,
     });
   }

@@ -387,6 +387,14 @@ test('series: episodes seen here → FINISHED there under the show, whole show F
   const rail = watcharr.plannedTitles();
   assert.deepEqual(rail.map((row) => [row.title, row.status, row.progress?.next?.season, row.progress?.next?.episode]).sort((a, b) => a[0].localeCompare(b[0])), [['Breaking Bad', 'WATCHING', 1, 4], ['The Wire', 'WATCHING', 2, 1]]);
 
+  // The watchlist hides what is already in the playlist (an episode of The
+  // Wire is) unless "show titles I already have"; a show whose seen episodes
+  // merely left the playlist is still to be continued, so it stays.
+  const watchlist = history.partitionKnown(rail, await playlist.knownTitles(), { hideKinds: ['movie', 'series'] });
+  assert.deepEqual(watchlist.results.map((row) => row.title), ['Breaking Bad']);
+  assert.deepEqual(watchlist.hiddenKnown.map((row) => [row.title, row.state]), [['The Wire', 'in-playlist']]);
+  assert.equal(history.partitionKnown(rail, await playlist.knownTitles(), { includeKnown: true, hideKinds: ['movie', 'series'] }).results.length, 2);
+
   // The known index tags the show in Search with its progress, hides nothing.
   const split = history.partitionKnown([{ title: 'The Wire', year: 2002, kind: 'series' }, { title: 'Breaking Bad', year: 2008, kind: 'series' }], await playlist.knownTitles());
   assert.equal(split.results.length, 2);
