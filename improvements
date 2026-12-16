@@ -1,3 +1,3 @@
 2026-12-14:
-- keep history of movies that are deleted from the playlist 
-- remove movie that are already in the playlist (or where deleted from the playlist) from search results and Discover titles (Trending now, Top 10, For you)
+- keep history of movies that are deleted from the playlist. advise if the application can detect if the movie is actually been watched (e.g. by seeing how long the movie played; more then 75% played --> movie is seen)
+- remove movie that are already in the playlist (or were deleted from the playlist) from search results and Discover titles (Trending now, Top 10, For you)
