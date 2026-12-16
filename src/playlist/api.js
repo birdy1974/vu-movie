@@ -261,13 +261,77 @@ router.get('/plays', wrap(async (_req, res) => {
   });
 }));
 
-/** "Not seen after all": drop the play records of one title. */
+/**
+ * "Not seen after all": drop the play records of one title. The title/year
+ * in the query cover plays recorded under other stream ids of the same
+ * title, and a title whose stream is already gone.
+ */
 router.delete('/plays/:streamId', wrap(async (req, res) => {
   const stream = await store.getStream(req.params.streamId);
   const dropped = history.forgetPlays({
-    streamId: req.params.streamId, title: stream?.title, year: stream?.year, kind: stream?.kind,
+    streamId: req.params.streamId,
+    title: stream?.title || String(req.query.title || '').trim(),
+    year: stream?.year || Number(req.query.year) || null,
+    kind: stream?.kind || String(req.query.kind || '').trim(),
   });
   res.json({ ok: true, dropped });
+}));
+
+/**
+ * The History tab: one row per title the app knows the fate of — in the
+ * playlist, removed from it, or only ever played (a preview, or a stream
+ * deleted before the history existed) — with its viewing summary.
+ */
+router.get('/viewing', wrap(async (req, res) => {
+  const baseUrl = baseUrlFrom(req);
+  const rows = [];
+  const seen = new Set();
+  const keyOf = (entry) => `${history.titleKey(entry)}|${Number(entry.year) || ''}`;
+  const push = (row) => {
+    if (seen.has(row.key)) return;
+    seen.add(row.key);
+    rows.push(row);
+  };
+  for (const entry of await playlist.entries({ baseUrl })) {
+    const stream = entry.stream;
+    const subject = { streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind };
+    push({
+      key: keyOf(subject), ...subject, kind: history.kindOf(stream.kind), state: 'in-playlist',
+      poster: stream.poster ? publicPosterUrl(stream.poster, stream.payload?.meta?.posterReferer || '') : '',
+      addedAt: entry.addedAt || null, removal: null, watch: entry.watch || null,
+    });
+  }
+  for (const event of playlist.removalHistory()) {
+    const subject = { streamId: event.streamId, title: event.title, year: event.year, kind: event.kind };
+    // The same title removed twice keeps the newest removal (the list is newest first).
+    push({
+      key: keyOf(subject), ...subject, state: 'removed',
+      poster: event.poster ? publicPosterUrl(event.poster, '') : '',
+      addedAt: event.addedAt || null,
+      removal: { eventId: event.eventId, removedAt: event.removedAt, reason: event.reason, forgotten: event.forgotten },
+      watch: playlist.watchState(subject),
+    });
+  }
+  for (const play of history.listPlays()) {
+    const subject = { streamId: play.streamId, title: play.title, year: play.year, kind: play.kind };
+    push({
+      key: keyOf(subject), ...subject, state: 'gone', poster: '', addedAt: null, removal: null,
+      watch: playlist.watchState(subject),
+    });
+  }
+  const watched = rows.filter((row) => row.watch);
+  res.json({
+    ok: true,
+    watchedPercent: history.watchedPercent(),
+    counts: {
+      titles: rows.length,
+      seen: watched.filter((row) => row.watch.seen).length,
+      played: watched.filter((row) => !row.watch.seen).length,
+      removed: rows.filter((row) => row.state === 'removed').length,
+      hidden: rows.filter((row) => row.state === 'removed' && !row.removal.forgotten).length,
+    },
+    rows,
+  });
 }));
 
 router.get('/check/schedule', wrap(async (_req, res) => {

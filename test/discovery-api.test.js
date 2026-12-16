@@ -130,3 +130,37 @@ test('discover rails leave out titles that are in the playlist or were removed f
   assert.equal(plays.count, 0);
   assert.equal(plays.minPlaySeconds, 30);
 });
+
+test('the History tab endpoint merges playlist, removals and plays into one row per title', async (t) => {
+  const history = await import('../src/playlist/history.js');
+  const app = createApp();
+  const server = await new Promise((resolve) => {
+    const instance = app.listen(0, '127.0.0.1', () => resolve(instance));
+  });
+  t.after(async () => { await new Promise((resolve) => server.close(resolve)); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // Historical Addition is in the playlist (test 1), Gone From The List was
+  // removed (test 2); a third title was only ever played (a browser preview).
+  history.recordPlay({ streamId: 'api-history-stream', title: 'Historical Addition', year: 2023, playheadSec: 5000, durationSec: 6000, endedAt: '2026-10-22T21:00:00Z' });
+  history.recordPlay({ streamId: 'api-removed-stream', title: 'Gone From The List', year: 2021, playheadSec: 600, durationSec: 6000, endedAt: '2026-10-21T21:00:00Z' });
+  history.recordPlay({ streamId: 'preview-only', title: 'Only Previewed', year: 2020, playheadSec: 300, endedAt: '2026-10-20T21:00:00Z' });
+
+  const viewing = await (await nativeFetch(`${base}/api/playlist/viewing`)).json();
+  assert.equal(viewing.ok, true);
+  const byTitle = Object.fromEntries(viewing.rows.map((row) => [row.title, row]));
+  assert.equal(byTitle['Historical Addition'].state, 'in-playlist');
+  assert.equal(byTitle['Historical Addition'].watch.seen, true);
+  assert.equal(byTitle['Gone From The List'].state, 'removed');
+  assert.equal(byTitle['Gone From The List'].removal.forgotten, true, 'forgotten in the previous test');
+  assert.equal(byTitle['Gone From The List'].watch.percent, 10);
+  assert.equal(byTitle['Only Previewed'].state, 'gone');
+  assert.equal(byTitle['Only Previewed'].watch.percent, null);
+  assert.deepEqual(viewing.counts, { titles: 3, seen: 1, played: 2, removed: 1, hidden: 0 });
+
+  // "Not seen" by title covers a title whose stream is gone.
+  const dropped = await (await nativeFetch(`${base}/api/playlist/plays/preview-only?title=Only%20Previewed&year=2020`, { method: 'DELETE' })).json();
+  assert.equal(dropped.dropped, 1);
+  const after = await (await nativeFetch(`${base}/api/playlist/viewing`)).json();
+  assert.equal(after.counts.titles, 2);
+});

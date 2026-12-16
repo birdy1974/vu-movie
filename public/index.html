@@ -23,6 +23,7 @@
       <button data-p="subs" title="Subtitles"><span class="ico">▭</span><span class="lbl">Subtitles</span></button>
       <button data-p="tpl" title="Transcode"><span class="ico">⚒</span><span class="lbl">Transcode</span></button>
       <button data-p="list" title="Playlist"><span class="ico">☰</span><span class="lbl">Playlist</span></button>
+      <button data-p="hist" title="History"><span class="ico">◷</span><span class="lbl">History</span></button>
       <button data-p="stream" title="Stream"><span class="ico">▶</span><span class="lbl">Stream</span></button>
       <a class="navlink" href="/player" title="Web player — play the complete playlist in the browser"><span class="ico">🎬</span><span class="lbl">Web player</span></a>
       <button data-p="tpl-test" title="Test"><span class="ico">▷</span><span class="lbl">Test</span></button>
@@ -413,7 +414,7 @@
             <span class="mut" id="list-check-note" role="status" aria-live="polite"></span>
             <span class="mut" id="list-prepare-note" role="status" aria-live="polite"></span>
             <span class="mut" id="list-check-schedule" role="status" aria-live="polite"></span>
-            <button class="btn sm ghost" id="btn-list-removed" title="titles that left the playlist — they stay out of search and Discover until you say otherwise">🗂 removed titles</button>
+            <button class="btn sm ghost" id="btn-list-removed" title="History tab: titles that left the playlist — they stay out of search and Discover until you say otherwise">◷ removed titles</button>
             <button class="btn sm ghost" id="btn-list-refresh">⟳ refresh</button>
           </div>
         </div>
@@ -431,6 +432,29 @@
     </section>
 
     <!-- ============ STREAM (outputs of the playlist) ============ -->
+    <!-- ============ HISTORY ============ -->
+    <section id="p-hist" class="hide">
+      <h1>History <span class="tip" tabindex="0" role="note" aria-label="About the History tab" data-tip="What happened to every title: whether it was seen, how far it was played, and which titles were removed from the playlist. A title counts as seen once the play head reached the configured share of its length on the relay (box, VLC, browser preview). Removed titles stay out of Search and Discover until you show them again. The direct upstream link is not measured.">i</span></h1>
+      <div class="card">
+        <div class="spread">
+          <div class="row">
+            <div class="tabs" role="tablist" aria-label="History views">
+              <button type="button" class="on" data-hist-view="seen" aria-pressed="true">✓ Seen <span class="mut" data-hist-count="seen"></span></button>
+              <button type="button" data-hist-view="played" aria-pressed="false">Played, not finished <span class="mut" data-hist-count="played"></span></button>
+              <button type="button" data-hist-view="removed" aria-pressed="false">Removed <span class="mut" data-hist-count="removed"></span></button>
+              <button type="button" data-hist-view="all" aria-pressed="false">All titles <span class="mut" data-hist-count="titles"></span></button>
+            </div>
+          </div>
+          <div class="row">
+            <input id="hist-filter" placeholder="filter by title…" style="min-width:200px" aria-label="Filter history by title">
+            <button class="btn sm ghost" id="btn-hist-refresh">⟳ refresh</button>
+          </div>
+        </div>
+        <div class="meta" id="hist-summary" role="status" aria-live="polite" style="margin-top:8px">loading…</div>
+        <div id="hist-rows" class="hist-rows" style="margin-top:10px"><div class="meta">Loading…</div></div>
+      </div>
+    </section>
+
     <section id="p-stream" class="hide">
       <h1>Stream <span class="tip" tabindex="0" role="note" aria-label="About the Stream tab" data-tip="Every output URL of the complete playlist: VLC, playlists, Enigma2 bouquet and Xtream Codes. All of them read the Playlist tab — enable or reorder an item there and these URLs follow.">i</span></h1>
       <div class="card">
@@ -613,6 +637,7 @@
 <script src="/core.js"></script>
 <script src="/web-codecs.js"></script>
 <script src="/playlist.js"></script>
+<script src="/history.js"></script>
 <script src="/ffmpeg-editor.js"></script>
 <script src="/app.js"></script>
 </body>

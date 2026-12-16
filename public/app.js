@@ -132,6 +132,10 @@ async function openPage(page, { force = false } = {}) {
     case 'list':
       await VMPlaylist.refresh();
       break;
+    case 'hist':
+      await once('hist', () => VMHistory.init());
+      await VMHistory.refresh();
+      break;
     case 'stream':
       await once('stream', initStream);
       await refreshStream();

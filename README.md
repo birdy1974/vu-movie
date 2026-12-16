@@ -179,10 +179,17 @@ permissions, Container Manager project import, firewall, where the data lives).
 * **Removal history.** Every title that leaves the playlist — removed by you,
   or dropped because the stream was deleted or expired — is kept with a title
   snapshot (`playlist.removalHistory` in the config, `GET
-  /api/playlist/removals`). Playlist → **🗂 removed titles** lists them with
-  when, why and whether they were seen; **show again** lifts the search hiding
-  for one title, the record stays. Adding the title back to the playlist
-  takes precedence over its earlier removal.
+  /api/playlist/removals`). The **History** tab lists them with when, why and
+  whether they were seen; **show in search** lifts the search hiding for one
+  title, the record stays. Adding the title back to the playlist takes
+  precedence over its earlier removal.
+* **History tab.** One row per title the app knows the fate of (`GET
+  /api/playlist/viewing`): views **Seen**, **Played, not finished**,
+  **Removed** and **All titles**, a title filter, a progress bar with
+  *✓ seen 89 %* / *played 21 %* / *played 40 min* (length unknown), the
+  state (*in playlist*, *removed by you 2026-10-12*, *hidden from search*),
+  and per row **⌕ search** (runs the source search with known titles shown),
+  **↺ not seen** (forgets the plays) and **👁 show in search**.
 * **Seen or not.** The relay measures every play: when a session ends it
   records how far the play head got (ffmpeg's `out_time` plus the resume
   offset) against the movie's length (`playlist.playHistory`, `GET

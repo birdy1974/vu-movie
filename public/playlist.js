@@ -576,48 +576,6 @@ const VMPlaylist = (() => {
     return `<span title="${escapeHtml(title)}">${tag(`${watch.seen ? '✓ seen' : 'played'} ${watch.percent}%`, watch.seen ? 'ok' : 'info')}</span>`;
   }
 
-  /**
-   * The removal history: every title that left the playlist, with its
-   * viewing state. A removed title is kept out of search and Discover; the
-   * "show again" button lifts that for one title (the record stays).
-   */
-  async function openRemovedTitles() {
-    let data;
-    try { data = await api('/api/playlist/removals', { silent: true }); } catch (err) { toast(err.message, 'err'); return; }
-    const removals = Array.isArray(data.removals) ? data.removals : [];
-    const reasonText = { removed: 'removed by you', 'stream-deleted': 'stream deleted', expired: 'expired' };
-    const rows = removals.map((event) => `<tr data-removal="${escapeHtml(event.eventId)}">
-        <td>${escapeHtml(event.title)}${event.year ? ` <span class="mut">(${event.year})</span>` : ''}<div class="meta">${escapeHtml(event.kind || 'movie')}${event.sourceId ? ` · ${escapeHtml(event.sourceId)}` : ''}</div></td>
-        <td class="meta">${escapeHtml(String(event.removedAt || '').slice(0, 16).replace('T', ' '))}<div>${escapeHtml(reasonText[event.reason] || event.reason || '')}</div></td>
-        <td>${watchTagMarkup(event.watch) || '<span class="mut">not played</span>'}</td>
-        <td>${event.forgotten
-          ? tag('shown in search', '')
-          : `${tag('hidden from search', 'warn')} <button type="button" class="btn sm ghost" data-forget="${escapeHtml(event.eventId)}">show again</button>`}</td>
-      </tr>`).join('');
-    openModal({
-      title: `Removed titles (${removals.length})`,
-      className: 'wide',
-      body: `<p class="meta">Titles that left the playlist — removed by hand, or dropped because the stream was deleted or expired. They stay out of the search results and the Discover lists, so you do not add the same film twice; “show again” lifts that for one title. “Seen” means the play head reached ${Number(data.watchedPercent) || 75}% of the movie on the relay (box, VLC or browser preview).</p>
-        ${removals.length ? `<table class="removals"><thead><tr><th>Title</th><th>Removed</th><th>Viewing</th><th>Search / Discover</th></tr></thead><tbody>${rows}</tbody></table>` : '<div class="meta">Nothing has been removed from the playlist yet.</div>'}`,
-      onMount: (body) => {
-        body.addEventListener('click', async (event) => {
-          const button = event.target.closest('[data-forget]');
-          if (!button) return;
-          button.disabled = true;
-          try {
-            await api(`/api/playlist/removals/${encodeURIComponent(button.dataset.forget)}/forget`, { method: 'POST', silent: true });
-            const cell = button.closest('td');
-            if (cell) cell.innerHTML = tag('shown in search', '');
-            toast('The title shows up in search and Discover again', 'ok', 2500);
-          } catch (err) {
-            button.disabled = false;
-            toast(err.message, 'err');
-          }
-        });
-      },
-    });
-  }
-
   function rowMarkup(item, index) {
     const meta = [
       item.year ? String(item.year) : '',
@@ -1354,7 +1312,7 @@ const VMPlaylist = (() => {
 
   function wire() {
     $('#btn-list-refresh')?.addEventListener('click', () => refresh().then(() => toast('Playlist reloaded', 'ok', 2500)));
-    $('#btn-list-removed')?.addEventListener('click', openRemovedTitles);
+    $('#btn-list-removed')?.addEventListener('click', () => { VMHistory.setView('removed'); go('hist'); });
     $('#btn-list-check')?.addEventListener('click', () => checkStreams());
     $('#btn-list-prepare')?.addEventListener('click', () => prepareStreams());
     $('#btn-list-enable-all')?.addEventListener('click', () => setAllEnabled(true));

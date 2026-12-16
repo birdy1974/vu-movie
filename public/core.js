@@ -355,7 +355,7 @@ async function copyText(text) {
 
 /* ---------------- shared state ---------------- */
 
-const APP_PAGES = ['mobile', 'dash', 'find', 'subs', 'tpl', 'list', 'stream', 'tpl-test', 'logs', 'set'];
+const APP_PAGES = ['mobile', 'dash', 'find', 'subs', 'tpl', 'list', 'hist', 'stream', 'tpl-test', 'logs', 'set'];
 
 const OUTPUT_LABELS = {
   vlcTs: 'VLC / any player (.ts)',
