@@ -565,6 +565,16 @@ const VMPlaylist = (() => {
    * title (play head vs length, measured on the relay — see
    * playlist/history.js). Nothing until the title has been played once.
    */
+  /** "seen (Watcharr)" when the synced Watcharr has the title as FINISHED; "planned (Watcharr)" etc. otherwise. */
+  function externalTagMarkup(external) {
+    if (!external?.status) return '';
+    const status = String(external.status).toLowerCase();
+    const word = { finished: '✓ seen', planned: 'planned', watching: 'watching', dropped: 'dropped', hold: 'on hold' }[status] || status;
+    const cls = status === 'finished' ? 'ok' : status === 'planned' ? 'info' : status === 'dropped' ? 'warn' : '';
+    const when = external.at ? ` · ${String(external.at).slice(0, 10)}` : '';
+    return `<span title="${escapeHtml(`status in Watcharr: ${external.status}${when}`)}">${tag(`${word} (Watcharr)`, cls)}</span>`;
+  }
+
   function watchTagMarkup(watch) {
     if (!watch || !watch.plays) return '';
     const mins = Math.round((watch.playheadSec || 0) / 60);
@@ -590,7 +600,7 @@ const VMPlaylist = (() => {
       : tag('no subtitle');
     const templateTag = item.hasTemplate ? tag(templateLabel(item), 'alt') : tag(templateLabel(item));
     const session = item.session ? tag(`${item.session.clients || 0} client(s)`, 'info') : '';
-    const watch = watchTagMarkup(item.watch);
+    const watch = watchTagMarkup(item.watch) + externalTagMarkup(item.external);
     const health = healthOf(item.streamId);
     const broken = ['dead', 'expired'].includes(health?.state)
       || readinessOf(item.streamId)?.state === 'failed';

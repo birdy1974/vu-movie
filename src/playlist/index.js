@@ -39,6 +39,7 @@ import * as exporter from '../streams/export.js';
 import * as subs from '../subtitles/index.js';
 import * as enigma2 from '../enigma2/index.js';
 import * as history from './history.js';
+import * as watcharr from '../integrations/watcharr.js';
 
 const MAX_ITEMS = 300;
 
@@ -295,7 +296,10 @@ async function saveItemsNow(items = [], { streamsById = null, removalReason = 'r
     additionHistory,
     ...(removals.length ? { removalHistory } : {}),
   }, 'the playlist order and addition history');
-  if (additions.length) await repo.recordPlaylistAdditions(additions);
+  if (additions.length) {
+    await repo.recordPlaylistAdditions(additions);
+    try { history.events.emit('added', { additions }); } catch { /* a listener's problem */ }
+  }
   return next;
 }
 
@@ -383,6 +387,11 @@ export async function entries({ baseUrl = '' } = {}) {
       session: session ? relay.publicSession(session) : null,
       // How far it has been played across sessions; null until the first play.
       watch: history.watchStateFor({ streamId: stream.id, title: stream.title, year: stream.year, kind: stream.kind }),
+      // What Watcharr says about it ({ source, status, at }), null when unknown or not configured.
+      external: await watcharr.externalStateFor({
+        title: stream.title, year: stream.year, kind: stream.kind,
+        tmdbId: stream.tmdbId || stream.payload?.meta?.tmdbId || null,
+      }),
     });
   }
   return resolved;
@@ -450,7 +459,7 @@ export async function knownTitles() {
       imdbId: stream?.imdbId || meta.imdbId || last?.imdbId || null,
     });
   }
-  return history.buildKnownIndex({ items: snapshots, removals: history.listRemovals() });
+  return history.buildKnownIndex({ items: snapshots, removals: history.listRemovals(), external: watcharr.seenTitles() });
 }
 
 /** How far a playlist title has been played, from the relay's play records. */

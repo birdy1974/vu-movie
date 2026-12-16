@@ -193,6 +193,7 @@
           <div class="row">
             <button class="btn pri" id="btn-search">⌕ Search</button>
             <button type="button" class="btn ghost" id="btn-search-discover">✦ Trending / Top 10</button>
+            <button type="button" class="btn ghost hide" id="btn-search-watchlist" data-watcharr-only title="Titles that are PLANNED in your Watcharr — pick one to search the sources for it">☑ Watcharr watchlist</button>
             <label class="row" style="gap:6px;margin:0;color:var(--fg)"><input type="checkbox" id="q-moviebox" checked> include MovieBox</label>
             <span class="mut" id="find-hint"></span>
           </div>
@@ -442,6 +443,7 @@
               <button type="button" class="on" data-hist-view="seen" aria-pressed="true">✓ Seen <span class="mut" data-hist-count="seen"></span></button>
               <button type="button" data-hist-view="played" aria-pressed="false">Played, not finished <span class="mut" data-hist-count="played"></span></button>
               <button type="button" data-hist-view="removed" aria-pressed="false">Removed <span class="mut" data-hist-count="removed"></span></button>
+              <button type="button" data-hist-view="watcharr" aria-pressed="false" class="hide" data-hist-watcharr>Watcharr <span class="mut" data-hist-count="watcharr"></span></button>
               <button type="button" data-hist-view="all" aria-pressed="false">All titles <span class="mut" data-hist-count="titles"></span></button>
             </div>
           </div>

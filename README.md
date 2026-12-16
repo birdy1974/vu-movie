@@ -204,6 +204,36 @@ permissions, Container Manager project import, firewall, where the data lives).
   nobody reads, so a pause does not advance the play head. Not measured: the *direct upstream link* (it never
   touches the app) and the length of a movie ffprobe could not read (the row
   then says *played 93 min*, never *seen*).
+* **Watcharr two-way sync** (Settings → Watcharr). A self-hosted
+  [Watcharr](https://github.com/sbondCo/Watcharr) keeps the one watched list
+  for everything you see; vu-movie talks to it with the same login the web UI
+  uses (`POST /api/auth/`, then the whole list from `GET /api/watched`). Enter
+  the URL as the container sees it — Watcharr in another Docker stack means the
+  NAS IP and the published port, `http://192.168.1.10:3080`, not a service
+  name — plus username and password (a local Watcharr account, stored as a
+  secret), press **⇄ test connection**, tick **Enabled**, save.
+  *vu-movie → Watcharr:* a title that becomes **seen** here is marked
+  **FINISHED** there, dated with the last play (a DROPPED/HOLD you set in
+  Watcharr after that play is respected); a title added to the playlist that
+  Watcharr does not know becomes **PLANNED** — once, so deleting it in
+  Watcharr does not bring it back. *Watcharr → vu-movie:* titles FINISHED or
+  DROPPED there are hidden from Search and Discover like removed titles, tagged
+  *seen (Watcharr)* in the Playlist and History (its own **Watcharr** view
+  lists them, also the ones vu-movie never had); a playlist item FINISHED there
+  can be left alone, disabled or removed (**Playlist item FINISHED in
+  Watcharr**, applied once per title, the removal shows as *finished
+  (Watcharr)*); and what is PLANNED there is the **☑ Watcharr watchlist** button
+  in Search (and a tab of the Discover dialog) — click a title to search the
+  sources for it. A sync runs 3 s after start, every *N* minutes (0 = timer
+  off), a few seconds after a title is seen or added, and on **↻ sync now**;
+  the card shows the last result and the titles it could not match. Matching
+  is by TMDB id: a title that came from a source without one is looked up by
+  title and year with the TMDB key from Metadata (an exact, unambiguous hit
+  only), and stays on the *not matched* list otherwise. Movies and whole
+  series (Watcharr's `tv`, status only); per-episode progress is not synced
+  yet. `GET /api/watcharr/status`, `POST /api/watcharr/sync`, `POST
+  /api/watcharr/test`, `GET /api/discovery/watchlist`; env `WATCHARR_ENABLED`,
+  `WATCHARR_URL`, `WATCHARR_USERNAME`, `WATCHARR_PASSWORD` seed the settings.
 
 ### One stream for VLC
 * `http://<nas>:8080/s/<token>/<title>.ts` — a single continuous MPEG-TS.

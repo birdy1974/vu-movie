@@ -16,7 +16,7 @@ const VMHistory = (() => {
   let filter = '';
   let loading = null;
 
-  const reasonText = { removed: 'removed by you', 'stream-deleted': 'stream deleted', expired: 'expired' };
+  const reasonText = { removed: 'removed by you', 'stream-deleted': 'stream deleted', expired: 'expired', watched: 'finished (Watcharr)' };
   const day = (iso) => (iso ? String(iso).slice(0, 10) : '');
   const minutes = (sec) => Math.round((Number(sec) || 0) / 60);
 
@@ -26,13 +26,14 @@ const VMHistory = (() => {
       case 'seen': return rows.filter((row) => row.watch?.seen);
       case 'played': return rows.filter((row) => row.watch && !row.watch.seen);
       case 'removed': return rows.filter((row) => row.state === 'removed');
+      case 'watcharr': return rows.filter((row) => row.external);
       default: return rows;
     }
   }
 
   function sortRows(rows) {
     // Most recent activity first: last play, else the removal, else the addition.
-    const stamp = (row) => row.watch?.lastPlayedAt || row.removal?.removedAt || row.addedAt || '';
+    const stamp = (row) => row.watch?.lastPlayedAt || row.removal?.removedAt || row.addedAt || row.external?.at || '';
     return [...rows].sort((a, b) => String(stamp(b)).localeCompare(String(stamp(a))));
   }
 
@@ -49,13 +50,25 @@ const VMHistory = (() => {
       + `<span class="mut">${minutes(watch.playheadSec)}${length} · ${sessions}${last}</span>`;
   }
 
+  /** "seen (Watcharr)" / "planned (Watcharr)": what the synced Watcharr says about the title. */
+  function externalMarkup(external) {
+    if (!external?.status) return '';
+    const status = String(external.status).toLowerCase();
+    const word = { finished: 'seen', planned: 'planned', watching: 'watching', dropped: 'dropped', hold: 'on hold' }[status] || status;
+    const cls = status === 'finished' ? 'ok' : status === 'planned' ? 'info' : status === 'dropped' ? 'warn' : '';
+    const when = external.at ? ` ${day(external.at)}` : '';
+    return `<span title="status in Watcharr: ${escapeHtml(external.status)}${when}">${tag(`${word} (Watcharr)`, cls)}</span>`;
+  }
+
   function stateMarkup(row) {
-    if (row.state === 'in-playlist') return tag('in playlist', 'info');
+    const external = externalMarkup(row.external);
+    if (row.state === 'in-playlist') return tag('in playlist', 'info') + external;
     if (row.state === 'removed') {
       const why = reasonText[row.removal?.reason] || row.removal?.reason || 'removed';
-      return `${tag(`${why} ${day(row.removal?.removedAt)}`.trim(), 'warn')}${row.removal?.forgotten ? tag('shown in search') : tag('hidden from search', 'warn')}`;
+      return `${tag(`${why} ${day(row.removal?.removedAt)}`.trim(), 'warn')}${row.removal?.forgotten ? tag('shown in search') : tag('hidden from search', 'warn')}${external}`;
     }
-    return tag('not in playlist');
+    if (row.state === 'watcharr') return `${external}${['FINISHED', 'DROPPED'].includes(row.external?.status) ? tag('hidden from search', 'warn') : ''}`;
+    return tag('not in playlist') + external;
   }
 
   function thumbMarkup(row) {
@@ -91,6 +104,8 @@ const VMHistory = (() => {
     const host = $('#hist-rows');
     if (!host) return;
     const counts = data.counts || {};
+    $$('[data-hist-watcharr]').forEach((el) => el.classList.toggle('hide', !data.watcharr));
+    if (view === 'watcharr' && !data.watcharr) view = 'seen';
     $$('[data-hist-count]').forEach((el) => {
       const n = counts[el.dataset.histCount];
       el.textContent = Number.isFinite(n) ? `(${n})` : '';
@@ -108,7 +123,8 @@ const VMHistory = (() => {
         `${counts.seen ?? 0} seen`,
         `${counts.played ?? 0} played but not finished`,
         `${counts.removed ?? 0} removed${counts.hidden ? ` (${counts.hidden} hidden from search)` : ''}`,
-      ];
+        data.watcharr ? `${counts.watcharr ?? 0} seen in Watcharr` : '',
+      ].filter(Boolean);
       summary.textContent = `${parts.join(' · ')} · seen = play head reached ${data.watchedPercent || 75}% of the length on the relay`;
     }
     if (!rows.length) {
@@ -116,6 +132,7 @@ const VMHistory = (() => {
         seen: 'No title has been played to the end yet. Play one on the box, in VLC or in the browser preview and it appears here.',
         played: 'Nothing half-watched: every played title was either finished or never started.',
         removed: 'Nothing has been removed from the playlist yet.',
+        watcharr: 'Watcharr has no titles that match anything here yet — run a sync in Settings → Watcharr.',
         all: 'No titles yet — add one in Search.',
       }[view];
       host.innerHTML = `<div class="meta">${needle ? 'No title matches the filter.' : empty}</div>`;

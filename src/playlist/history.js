@@ -23,8 +23,17 @@
  * reading/writing of config happens in playlist/index.js.
  */
 
+import { EventEmitter } from 'node:events';
 import { getConfig, saveConfig } from '../core/config.js';
 import { log, errorText } from '../core/log.js';
+
+/**
+ * 'play'  { play, summary }   a play was recorded (summary = watchSummary of the title)
+ * 'added' { additions }       titles were added to the playlist
+ * Integrations (Watcharr) listen here instead of being imported by the playlist.
+ */
+export const events = new EventEmitter();
+events.setMaxListeners(20);
 
 const MAX_REMOVALS = 2000;
 const MAX_PLAYS = 2000;
@@ -160,7 +169,7 @@ export function playsFor(plays = [], entry = {}) {
  * Discover rails. Each entry: { state: 'in-playlist'|'removed', title, year,
  * kind, streamId, removedAt, reason, eventId, tmdbId, imdbId }.
  */
-export function buildKnownIndex({ items = [], removals = [] } = {}) {
+export function buildKnownIndex({ items = [], removals = [], external = [] } = {}) {
   const index = { byTmdb: new Map(), byImdb: new Map(), byTitle: new Map(), size: 0 };
   const add = (entry) => {
     if (!entry?.title) return;
@@ -172,8 +181,16 @@ export function buildKnownIndex({ items = [], removals = [] } = {}) {
     if (!index.byTitle.has(key)) index.byTitle.set(key, []);
     index.byTitle.get(key).push(entry);
   };
-  // Removed titles first, current items last: an item that is in the
-  // playlist *now* wins over its own earlier removal.
+  // Seen elsewhere (Watcharr) first, then removed titles, current items
+  // last: an item that is in the playlist *now* wins over everything else.
+  for (const seen of external) {
+    if (!seen?.title && !seen?.tmdbId) continue;
+    add({
+      state: 'seen-elsewhere', title: seen.title || `tmdb:${seen.tmdbId}`, year: seen.year, kind: seen.kind,
+      streamId: null, removedAt: seen.at || null, reason: `${seen.source || 'external'}:${String(seen.status || '').toLowerCase()}`,
+      eventId: null, tmdbId: seen.tmdbId, imdbId: seen.imdbId, source: seen.source || 'external', status: seen.status || null,
+    });
+  }
   for (const removal of removals) {
     if (!removal || removal.forgotten) continue;
     add({
@@ -212,7 +229,7 @@ export function matchKnown(index, candidate = {}) {
   // entry without a year matches on the title alone.
   const fits = entries.filter((entry) => !year || !entry.year || Math.abs(entry.year - year) <= 1);
   if (!fits.length) return null;
-  return fits.find((entry) => entry.state === 'in-playlist') || fits[fits.length - 1];
+  return fits.find((entry) => entry.state === 'in-playlist') || fits.find((entry) => entry.state === 'removed') || fits[fits.length - 1];
 }
 
 /**
@@ -239,6 +256,7 @@ export function publicKnown(entry) {
   return {
     state: entry.state, streamId: entry.streamId || null, removedAt: entry.removedAt || null,
     reason: entry.reason || null, eventId: entry.eventId || null,
+    ...(entry.source ? { source: entry.source, status: entry.status || null } : {}),
   };
 }
 
@@ -306,6 +324,7 @@ export function recordPlay(event = {}) {
   const play = normalisePlay(event);
   if (!play || play.playheadSec < MIN_PLAY_SECONDS) return null;
   persist({ playHistory: appendCapped(listPlays(), play, MAX_PLAYS) }, 'the play history');
+  try { events.emit('play', { play, summary: watchStateFor(play) }); } catch { /* a listener's problem */ }
   return play;
 }
 

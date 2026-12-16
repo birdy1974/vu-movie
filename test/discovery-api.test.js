@@ -156,7 +156,7 @@ test('the History tab endpoint merges playlist, removals and plays into one row 
   assert.equal(byTitle['Gone From The List'].watch.percent, 10);
   assert.equal(byTitle['Only Previewed'].state, 'gone');
   assert.equal(byTitle['Only Previewed'].watch.percent, null);
-  assert.deepEqual(viewing.counts, { titles: 3, seen: 1, played: 2, removed: 1, hidden: 0 });
+  assert.deepEqual(viewing.counts, { titles: 3, seen: 1, played: 2, removed: 1, hidden: 0, watcharr: 0 });
 
   // "Not seen" by title covers a title whose stream is gone.
   const dropped = await (await nativeFetch(`${base}/api/playlist/plays/preview-only?title=Only%20Previewed&year=2020`, { method: 'DELETE' })).json();

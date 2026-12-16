@@ -7,3 +7,7 @@ config/sessions/
 .DS_Store
 .env
 coverage/
+
+# python bytecode (the receiver plugin tests import the plugin)
+__pycache__/
+*.pyc

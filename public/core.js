@@ -371,6 +371,8 @@ const OUTPUT_TYPES = ['vlcTs', 'vlcMkv', 'm3u8', 'm3u', 'enigma2', 'direct', 'do
 
 const state = {
   health: null,
+  /* GET /api/watcharr/status — whether the Watcharr sync is on (Search button, Discover tab). */
+  watcharr: null,
   sources: [],
   selectedSources: [],
   results: [],

@@ -405,6 +405,26 @@ export const DEFAULTS = {
     omdbApiKey: process.env.OMDB_API_KEY || '',
     language: process.env.METADATA_LANGUAGE || 'en-US',
   },
+  /**
+   * Watcharr (self-hosted watched list) two-way sync — see
+   * src/integrations/watcharr.js. `state` is bookkeeping, not a setting.
+   */
+  watcharr: {
+    enabled: String(process.env.WATCHARR_ENABLED || 'false').toLowerCase() === 'true',
+    url: process.env.WATCHARR_URL || '',
+    username: process.env.WATCHARR_USERNAME || '',
+    password: process.env.WATCHARR_PASSWORD || '',
+    syncIntervalMinutes: 15,
+    /** Seen here (play head ≥ playlist.watchedPercent) → FINISHED there. */
+    pushFinished: true,
+    /** Added to the playlist → PLANNED there (when Watcharr does not know the title). */
+    pushPlanned: true,
+    /** FINISHED/DROPPED there → hidden from Search/Discover and tagged here. */
+    pullHide: true,
+    /** Playlist item that is FINISHED there: none | disable | remove. */
+    onFinished: 'none',
+    state: { pushed: {}, applied: [] },
+  },
   enigma2: {
     host: process.env.ENIGMA2_HOST || '',
     port: Number(process.env.ENIGMA2_PORT || 80),
@@ -765,6 +785,7 @@ const SECRET_PATHS = [
   'app.password',
   'enigma2.password',
   'playlist.xtreamPassword',
+  'watcharr.password',
   'subtitles.keys.opensubtitlesCom',
   'subtitles.keys.subdl',
   'subtitles.credentials.opensubtitlesOrgPass',
@@ -919,7 +940,8 @@ export function publicConfig() {
     additionHistory: _additionHistory, removedStreamIds: _removedStreamIds,
     removalHistory: _removalHistory, playHistory: _playHistory, ...publicPlaylist
   } = current.playlist || {};
-  const clone = structuredClone({ ...current, playlist: publicPlaylist });
+  const { state: _watcharrState, ...publicWatcharr } = current.watcharr || {};
+  const clone = structuredClone({ ...current, playlist: publicPlaylist, watcharr: publicWatcharr });
   // Custom commands can contain credentials or private origin details. They are
   // served only by /api/ffmpeg/templates to the template editor, never the
   // general settings/health config response.
@@ -928,6 +950,7 @@ export function publicConfig() {
   clone.app.password = mask(clone.app.password);
   clone.db.url = clone.db.url ? clone.db.url.replace(/:[^:@/]*@/, ':***@') : '';
   clone.enigma2.password = mask(clone.enigma2.password);
+  clone.watcharr.password = mask(clone.watcharr.password);
   // The Xtream password is a real credential (it guards the /xtream/<token>/…
   // playback URLs), so Settings shows the same mask as every other password.
   // The Stream tab keeps showing it in clear text: that panel exists so the

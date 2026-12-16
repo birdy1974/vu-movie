@@ -42,6 +42,7 @@ import { ensureStreamPlot, rememberEnrichedPlot } from '../metadata/plots.js';
 import * as discovery from '../metadata/discovery.js';
 import * as playlist from '../playlist/index.js';
 import { partitionKnown } from '../playlist/history.js';
+import * as watcharr from '../integrations/watcharr.js';
 import { reconfigurePlaylistMaintenance, kickPlaylistPrewarm } from '../playlist/maintenance.js';
 import { ensureStreamReady, prewarmStream, markStreamVerified } from '../streams/recovery.js';
 import { getReadiness } from '../streams/readiness.js';
@@ -325,6 +326,7 @@ router.put('/config', wrap(async (req, res) => {
   if (patch.app?.logLevel) setLogLevel(patch.app.logLevel);
   if (patch.enigma2) enigma2.resetStatusCache();
   if (patch.playlist) reconfigurePlaylistMaintenance();
+  if (patch.watcharr) watcharr.reconfigure();
   res.json({ ok: true, config: publicConfig(), changed: Object.keys(patch) });
 }));
 
@@ -1515,10 +1517,22 @@ router.get('/metadata/status', wrap(async (req, res) => {
   });
 }));
 
+/** Watcharr two-way sync: status, manual sync, connection test (see integrations/watcharr.js). */
+router.get('/watcharr/status', wrap(async (_req, res) => res.json({ ok: true, ...watcharr.status() })));
+router.post('/watcharr/sync', wrap(async (_req, res) => {
+  const summary = await watcharr.syncNow({ reason: 'manual' });
+  res.status(summary.ok ? 200 : 502).json({ ok: summary.ok, summary, status: watcharr.status() });
+}));
+router.post('/watcharr/test', wrap(async (req, res) => {
+  const body = req.body || {};
+  const result = await watcharr.testConnection({ url: body.url, username: body.username, password: body.password });
+  res.json(result);
+}));
+
 router.get('/discovery/:list', wrap(async (req, res) => {
   const list = String(req.params.list || '').trim().toLowerCase();
-  if (!['trending', 'top10', 'for-you'].includes(list)) {
-    return res.status(404).json({ ok: false, error: 'discovery list must be trending, top10, or for-you' });
+  if (!['trending', 'top10', 'for-you', 'watchlist'].includes(list)) {
+    return res.status(404).json({ ok: false, error: 'discovery list must be trending, top10, for-you, or watchlist' });
   }
   const requestedType = String(req.query.type || 'all').trim().toLowerCase();
   const type = requestedType === 'tv' ? 'series' : requestedType;
@@ -1528,6 +1542,19 @@ router.get('/discovery/:list', wrap(async (req, res) => {
   const parsedLimit = Number(req.query.limit);
   const limit = Number.isFinite(parsedLimit) && parsedLimit > 0 ? Math.min(50, Math.floor(parsedLimit)) : (list === 'top10' ? 10 : 20);
   const window = req.query.window === 'day' ? 'day' : 'week';
+  if (list === 'watchlist') {
+    // PLANNED in Watcharr. Titles already in the playlist are tagged (not
+    // hidden): the point of the list is to see what is still to be added.
+    const state = watcharr.status();
+    if (!state.enabled) return res.status(503).json({ ok: false, error: 'Watcharr sync is not enabled. Turn it on in Settings → Watcharr.' });
+    if (!state.remote.fetchedAt) await watcharr.syncNow({ reason: 'watchlist' });
+    const items = watcharr.plannedTitles().filter((item) => type === 'all' || item.type === type);
+    const split = partitionKnown(items, await knownIndexFor(), { includeKnown: true });
+    return res.json({
+      ok: true, list, type, items: split.results.slice(0, limit), hidden: [], includeKnown: true,
+      fetchedAt: watcharr.status().remote.fetchedAt, total: items.length,
+    });
+  }
   let history = null;
   if (list === 'for-you') {
     history = await playlist.additionHistory();
