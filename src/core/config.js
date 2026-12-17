@@ -447,8 +447,14 @@ export const DEFAULTS = {
     /** FTP file transport for bouquet/subtitle uploads; OpenWebif only reloads/queries. */
     ftpEnabled: String(process.env.ENIGMA2_FTP || 'true').toLowerCase() === 'true',
     ftpPort: Number(process.env.ENIGMA2_FTP_PORT || 21),
-    /** Re-push the bouquet automatically after every scrape. */
+    /**
+     * Push the bouquet automatically after every playlist change (an item
+     * added, removed, re-ordered, enabled/disabled, another template or
+     * subtitle, a stream deleted). A burst of edits is collected for
+     * `autoPushDelaySec` seconds and pushed once (playlist/autopush.js).
+     */
     autoPush: String(process.env.ENIGMA2_AUTO_PUSH || 'false').toLowerCase() === 'true',
+    autoPushDelaySec: Number(process.env.ENIGMA2_AUTO_PUSH_DELAY_SEC || 5),
   },
   /**
    * The Playlist tab's ordered list of streams.

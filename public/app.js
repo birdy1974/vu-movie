@@ -3918,7 +3918,7 @@ const SETTINGS_SECTIONS = [
     fields: [
       ['host', 'text'], ['port', 'number'], ['username', 'text'], ['password', 'password'],
       ['bouquetName', 'text'], ['rootDir', 'text'], ['serviceType', 'select', ENIGMA2_SERVICE_TYPE_OPTIONS],
-      ['ftpEnabled', 'bool'], ['ftpPort', 'number'], ['autoPush', 'bool'],
+      ['ftpEnabled', 'bool'], ['ftpPort', 'number'], ['autoPush', 'bool'], ['autoPushDelaySec', 'number'],
     ],
   },
   {
@@ -3951,6 +3951,7 @@ const SETTINGS_NOTES = {
   playlist: 'Stream health checks, automatic recovery and keep-warm: enabled items are kept proved-playable in the background, so zapping to a film on the box starts it at once instead of checking (or repairing) its link while the box waits. A refreshed upstream keeps the same stream id/token and existing playlist URLs.',
   xtream: 'The account an Xtream Codes app (TiviMate, IPTV Smarters, …) logs in with. The server address and the ready-to-paste credentials are on the Stream tab; the playlist token stays part of that address.',
   watcharr: 'Two-way sync with a self-hosted Watcharr (watcharr.io). vu-movie → Watcharr: a title seen here (play head past the “seen” share) becomes FINISHED, a title added to the playlist becomes PLANNED. Watcharr → vu-movie: titles FINISHED or DROPPED there are hidden from Search and Discover and tagged “seen (Watcharr)”, a playlist item FINISHED there can be disabled or removed, and what is PLANNED there is one click away in Search. Titles are matched by TMDB id, so a TMDB key (Metadata) is needed for titles that came without one. Movies and whole series; episodes are not synced yet.',
+  enigma2: 'The receiver: where the bouquet goes (OpenWebif for the reload, FTP or a mounted /etc/enigma2 for the files), which player opens an entry, and whether the bouquet follows every playlist change by itself.',
   scraper: 'Headless-browser and ffprobe behaviour while resolving a stream.',
   storage: 'Folders inside the container, and how much disk the cache may use.',
   app: 'The web server itself — port, login and token lifetime. The login applies as soon as it is saved (the browser asks for it on the next request) and needs both fields: a username without a password, or a password without a username, leaves the UI open on the LAN. The port needs a container restart.',
@@ -4018,7 +4019,8 @@ const SETTINGS_LABELS = {
   'enigma2.serviceType': ['Service type', 'Which player on the box opens a bouquet entry: 4097 = Enigma2’s own servicemp3 (GStreamer), 5001 = ServiceApp gstplayer, 5002 = ServiceApp exteplayer3, 1 = DVB (tuner). This decides what the Enigma2 output may write — GStreamer shows a black screen on Matroska arriving through the bouquet’s .ts reference, while exteplayer3 (5002) demuxes Matroska itself and is the only player that shows a soft subtitle track. MPEG-TS plays on all of them. 5001/5002 need the ServiceApp plugin on the box; re-push the bouquet after changing this.'],
   'enigma2.ftpEnabled': ['FTP upload', 'Upload the bouquet and subtitles over FTP instead of HTTP.'],
   'enigma2.ftpPort': ['FTP port', '21 by default.'],
-  'enigma2.autoPush': ['Auto push', 'Push the bouquet after every playlist change.'],
+  'enigma2.autoPush': ['Push automatically on playlist changes', 'When the playlist changes — a title added or removed, the order changed, an item enabled or disabled, another template or subtitle, a stream deleted — the updated bouquet (and its EPG) is pushed to the box by itself, exactly like pressing “push bouquet” on the Playlist tab. Turning this on pushes the current list once. Needs FTP (or a mounted /etc/enigma2) like a manual push.'],
+  'enigma2.autoPushDelaySec': ['Auto push delay (s)', 'How long a burst of edits is collected before the one push that follows — re-ordering five items or ticking three boxes is one upload. 0 = push right away; 5 by default.'],
 
   'scraper.browserConcurrency': ['Browser concurrency', 'How many headless pages may resolve at the same time.'],
   'scraper.browserIdleSeconds': ['Browser idle (s)', 'Close the headless browser after this many idle seconds.'],
@@ -4058,6 +4060,63 @@ function xtreamAccountNote(playlistSection = {}) {
     ? 'password set (masked here — the Stream tab shows the full account)'
     : 'no password set, so the playlist token doubles as it';
   return `<div class="mut" style="margin-top:10px">Account in use: <b>${escapeHtml(username)}</b> — ${escapeHtml(passwordNote)}. The Stream tab lists the server address to paste into the IPTV app.</div>`;
+}
+
+/** Status line under the Enigma2 settings card: what the automatic push did last. */
+function enigma2AutoPushTools() {
+  return `<div class="row" style="margin-top:10px">
+      <button type="button" class="btn sm ghost" id="btn-autopush-now" title="push the playlist bouquet to the box now (same as the Playlist tab's button)">⇪ push bouquet now</button>
+    </div>
+    <div class="mut" id="autopush-status" role="status" aria-live="polite" style="margin-top:8px">…</div>`;
+}
+
+function autoPushStatusText(status) {
+  if (!status) return 'automatic push: status unavailable';
+  const when = (iso) => String(iso || '').slice(0, 16).replace('T', ' ');
+  const parts = [status.enabled
+    ? `automatic push on — a change is pushed ${status.delaySec ? `${status.delaySec} s after the last edit` : 'right away'}`
+    : 'automatic push off — the box only gets the bouquet when you press push'];
+  if (status.baseUrl) parts.push(`links point at ${status.baseUrl}`);
+  else parts.push('no base URL known yet — set Settings → Application → Base URL so background pushes can build the links');
+  if (status.running) parts.push('pushing now…');
+  else if (status.pending) parts.push(`push scheduled (${(status.pending.reasons || []).join(', ')})`);
+  const last = status.last;
+  if (last) {
+    parts.push(last.ok
+      ? `last push ${when(last.at)} (${last.reason}): ${last.entries} entr${last.entries === 1 ? 'y' : 'ies'}${last.via ? ` via ${last.via}` : ''}${last.epg?.state === 'error' ? ` — EPG: ${last.epg.message}` : ''}`
+      : `last push ${when(last.at)} (${last.reason}) failed: ${last.error}`);
+  } else if (status.enabled) parts.push('no automatic push yet this run');
+  if (status.counters && (status.counters.pushes || status.counters.failures)) parts.push(`${status.counters.pushes} pushed, ${status.counters.failures} failed since start`);
+  return parts.join(' · ');
+}
+
+async function renderAutoPushStatus() {
+  const out = $('#autopush-status');
+  if (!out) return;
+  try {
+    const data = await api('/api/playlist/autopush', { silent: true });
+    out.textContent = autoPushStatusText(data);
+  } catch (error) {
+    out.textContent = `automatic push: ${error.message}`;
+  }
+}
+
+function wireAutoPushTools() {
+  $('#btn-autopush-now')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const out = $('#autopush-status');
+    if (out) out.innerHTML = '<span class="spin"></span> Pushing the bouquet…';
+    try {
+      const data = await api('/api/playlist/enigma2', { method: 'POST', body: { action: 'push' }, silent: true });
+      toast(`Bouquet pushed: ${data.bouquet?.count ?? data.bouquet?.entries ?? 0} entries${data.epg?.message ? ` — ${data.epg.message}` : ''}`, 'ok', 8000);
+    } catch (error) {
+      toast(`Bouquet push failed: ${error?.data?.error || error.message}`, 'err', 10000);
+    } finally {
+      button.disabled = false;
+      renderAutoPushStatus().catch(() => {});
+    }
+  });
 }
 
 /** Buttons + status line under the Watcharr settings card. */
@@ -4225,10 +4284,13 @@ async function loadSettings() {
         </div>
         ${section.key === 'xtream' ? xtreamAccountNote(source) : ''}
         ${section.key === 'watcharr' ? watcharrTools() : ''}
+        ${section.key === 'enigma2' ? enigma2AutoPushTools() : ''}
       </div>`;
     }).join('');
     wireWatcharrTools();
     renderWatcharrStatus().catch(() => {});
+    wireAutoPushTools();
+    renderAutoPushStatus().catch(() => {});
     const hint = $('#settings-hint');
     if (hint) hint.textContent = `${SETTINGS_SECTIONS.length} section(s) loaded from /api/config`;
   } catch (error) {
@@ -4283,6 +4345,7 @@ async function saveSettings() {
   if (saved?.config) state.config = saved.config;
   toast('Settings saved to /config/vumovie.json', 'ok');
   if (patch.watcharr) setTimeout(() => renderWatcharrStatus().catch(() => {}), 400);
+  if (patch.enigma2 || patch.playlist) setTimeout(() => renderAutoPushStatus().catch(() => {}), 400);
   if (loginTouched) {
     if (loginAfter && passwordAfter) toast(`Login “${loginAfter}” is active now — the browser asks for it on the next request`, 'warn', 10000);
     else if (loginAfter) toast(`No password set, so the login stays off — the UI is open on the LAN. Add a password to switch “${loginAfter}” on.`, 'warn', 10000);

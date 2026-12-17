@@ -240,8 +240,33 @@ function removalEventFor(item, { stream = null, additions = [], reason = 'remove
   });
 }
 
+/**
+ * What the receiver sees of the playlist: the enabled items, their order and
+ * the per-item choices that change a bouquet entry (template → container,
+ * subtitle). Two lists with the same signature produce the same bouquet, so
+ * a save that only touches `addedAt` or a disabled item's language is not a
+ * change worth a push.
+ */
+export function bouquetSignature(items = []) {
+  return JSON.stringify([
+    name(),
+    items.filter((item) => item.enabled !== false)
+      .map((item) => [item.streamId, item.templateId || '', item.subtitleMode || '', item.subtitleLanguage || '']),
+  ]);
+}
+
+/**
+ * Tell the listeners (the automatic bouquet push) that the playlist as the
+ * outputs see it has changed. `history.events` 'changed' carries the reason
+ * and a count; it is emitted after the change is persisted.
+ */
+export function notifyChanged(reason = 'changed', extra = {}) {
+  try { history.events.emit('changed', { reason, at: new Date().toISOString(), ...extra }); } catch { /* a listener's problem */ }
+}
+
 async function saveItemsNow(items = [], { streamsById = null, removalReason = 'removed' } = {}) {
   const previous = rawItems();
+  const signatureBefore = bouquetSignature(previous);
   const next = [];
   const seen = new Set();
   for (const raw of items) {
@@ -301,6 +326,12 @@ async function saveItemsNow(items = [], { streamsById = null, removalReason = 'r
   if (additions.length) {
     await repo.recordPlaylistAdditions(additions);
     try { history.events.emit('added', { additions }); } catch { /* a listener's problem */ }
+  }
+  if (bouquetSignature(next) !== signatureBefore) {
+    const reason = additions.length && removals.length ? 'changed'
+      : additions.length ? 'added' : removals.length ? (removals.every((event) => event.reason === 'stream-deleted') ? 'stream-deleted' : removalReason)
+        : previous.length === next.length && previous.every((item, i) => item.streamId === next[i]?.streamId) ? 'updated' : 'reordered';
+    notifyChanged(reason, { count: next.length, added: additions.length, removed: removals.length });
   }
   return next;
 }

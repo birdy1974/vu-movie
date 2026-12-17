@@ -542,6 +542,22 @@ page instead of from guesswork.
 ### Enigma2 bouquet
 * Generates `userbouquet.<name>.tv` with `#SERVICE <type>:…` entries,
   `#DESCRIPTION` lines, and per-season separators for series.
+* **Push automatically on playlist changes** (Settings → Enigma2,
+  `ENIGMA2_AUTO_PUSH=true`, off by default): every change to the playlist —
+  a title added or removed, the order changed, an item enabled or disabled,
+  another template or subtitle, a stream deleted — pushes the updated bouquet
+  and its EPG to the box by itself, through the same code path as the
+  **push bouquet** button (FTP or a mounted `/etc/enigma2` is needed just the
+  same). A burst of edits is collected for **Auto push delay** seconds
+  (`ENIGMA2_AUTO_PUSH_DELAY_SEC`, 5 by default, 0 = at once) and pushed
+  once; a change that lands while a push is running queues one more push, so
+  the box always ends on the latest list. Turning the option on pushes the
+  current list once, as does changing the service type, bouquet or playlist
+  name. The links in the bouquet use **Settings → Application → Base URL**
+  when set, otherwise the URL the browser last used to reach vu-movie (at
+  boot, before any request: the host's LAN address and port). The Enigma2
+  settings card shows the last automatic push, what is scheduled and a
+  **⇪ push bouquet now** button; `GET /api/playlist/autopush` has the same.
 
 **The service type picks the player that opens the stream on the box**, and
 that player decides what the `enigma2` output may write. Set it in **Settings →

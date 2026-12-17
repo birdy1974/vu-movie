@@ -33,9 +33,9 @@ import * as store from '../streams/store.js';
 import * as exporter from '../streams/export.js';
 import * as relay from '../streams/relay.js';
 import * as enigma2 from '../enigma2/index.js';
-import { pushPlaylistEpg, readPlaylistEpgStatus } from '../enigma2/epg.js';
-import { enrichEpgPlots } from '../enigma2/epg-metadata.js';
-import { storedPlot, backfillStoredPlots, providersConfigured } from '../metadata/plots.js';
+import { readPlaylistEpgStatus } from '../enigma2/epg.js';
+import { publishPlaylist, bouquetEntries } from './publish.js';
+import * as autopush from './autopush.js';
 import { publicPosterUrl } from '../http/poster-proxy.js';
 import { OUTPUT_LABELS, OUTPUT_TYPES, requestAbortSignal } from '../http/api.js';
 import * as playlist from './index.js';
@@ -66,7 +66,9 @@ function baseUrlFrom(req) {
   const configured = getConfig().app.baseUrl;
   if (configured) return String(configured).replace(/\/$/, '');
   const proto = req.headers['x-forwarded-proto'] || req.protocol || 'http';
-  return `${proto}://${req.get('host')}`;
+  const url = `${proto}://${req.get('host')}`;
+  autopush.rememberBaseUrl(url); // background pushes build their links the same way (this router is mounted on its own)
+  return url;
 }
 
 /**
@@ -703,15 +705,8 @@ router.get('/m3u', wrap(async (req, res) => {
   res.send(built.text);
 }));
 
-/** Serialize the complete bouquet + EPG publication, not just individual FTP writes.
- * Otherwise a second push can replace the bouquet while the first is waiting
- * for metadata and then receive the first push's stale EPG mapping. */
-let playlistPushQueue = Promise.resolve();
-export function serialPlaylistPush(operation) {
-  const current = playlistPushQueue.then(operation);
-  playlistPushQueue = current.catch(() => {});
-  return current;
-}
+/** Re-exported for the tests and older callers; the implementation lives in ./publish.js. */
+export { serialPlaylistPush } from './publish.js';
 
 /** Enigma2 bouquet preview or push for the playlist (enabled items, in order). */
 router.post('/enigma2', wrap(async (req, res) => {
@@ -721,45 +716,14 @@ router.post('/enigma2', wrap(async (req, res) => {
     return res.json({ ok: true, mode: 'preview', warnings: built.warnings || [], bouquet: built, ...enigma2.previewBouquet(await bouquetEntries(baseUrl), { name: playlist.name() }) });
   }
   const dryRun = Boolean(req.body?.dryRun);
-  const { built, warnings, result, epg } = await serialPlaylistPush(async () => {
-    const built = await playlist.bouquet(baseUrl, { serviceType: Number(req.body?.serviceType) || null });
-    const warnings = built.warnings || [];
-    const entries = await bouquetEntries(baseUrl);
-    const result = await enigma2.pushBouquet(entries, { name: playlist.name(), dryRun });
-    let epg = null;
-    if (result.ok && !dryRun) {
-      if (!result.reloadOk) {
-        epg = { state: 'error', message: 'Bouquet uploaded but reload failed; EPG import not requested. Restore OpenWebif and push again.' };
-      } else {
-        try {
-          // Plots come stored on the stream records (add time + backfill);
-          // the bounded lookup is only a last resort for entries without one.
-          const enriched = await enrichEpgPlots(entries);
-          epg = pushPlaylistEpg(enriched, result.bouquet, getConfig().enigma2);
-          const missing = enriched.filter((entry) => !String(entry.plot || '').trim()).length;
-          epg.plots = { total: enriched.length, missing };
-          if (missing && providersConfigured()) {
-            epg.message += ` ${missing} of ${enriched.length} plots are still missing; they are being looked up in the background — push again later to publish them.`;
-            backfillStoredPlots({ reason: 'bouquet-push' }).catch(() => {});
-          } else if (missing) {
-            epg.message += ` ${missing} of ${enriched.length} entries have no plot (no TMDB/OMDB key in Settings → Metadata).`;
-          }
-        } catch (err) {
-          epg = { state: 'error', message: `Bouquet pushed, but EPG setup failed: ${errorText(err)}` };
-          log.warn('playlist', 'playlist EPG update failed', { error: errorText(err) });
-        }
-      }
-    }
-    return { built, warnings, result, epg };
-  });
-  log.info('playlist', `bouquet ${result.ok ? 'pushed' : 'push failed'} from the playlist`, {
-    entries: built.count, dryRun, via: result.transport?.via || result.transport || null,
-    serviceType: built.serviceType, player: built.player,
-  });
-  // Prove (and if needed repair) enabled links without holding the push open.
-  if (result.ok && !dryRun) kickPlaylistPrewarm({ reason: 'bouquet-push' });
+  const { built, warnings, result, epg } = await publishPlaylist(baseUrl, { dryRun, serviceType: req.body?.serviceType, reason: 'button' });
   res.status(result.ok ? 200 : 502).json({ ok: result.ok, mode: 'push', warnings, bouquet: built, ...result, epg });
 }));
+
+/** The automatic push (Settings → Enigma2 → Auto push): state, last result, pending. */
+router.get('/autopush', (req, res) => {
+  res.json({ ok: true, ...autopush.status() });
+});
 
 /** Read the helper's latest acknowledgement; no claim of completion on upload. */
 router.get('/enigma2/epg-status', wrap(async (req, res) => {
@@ -771,23 +735,4 @@ router.get('/enigma2/epg-status', wrap(async (req, res) => {
 }));
 
 /** The bouquet entries of the enabled playlist items (shared by preview and push). */
-async function bouquetEntries(baseUrl) {
-  return (await playlist.enabledStreams()).map((stream) => ({
-    title: stream.title,
-    year: stream.year,
-    url: store.urlsFor(stream, baseUrl).forBox,
-    description: `${stream.title}${stream.year ? ` (${stream.year})` : ''}`,
-    // The stored metadata plot first (the one the details view showed), then
-    // the scraper's description; `streamId` lets a push-time lookup store its find.
-    plot: storedPlot(stream),
-    streamId: stream.id,
-    kind: stream.kind || 'movie',
-    imdbId: stream.payload?.meta?.imdbId || null,
-    tmdbId: stream.payload?.meta?.tmdbId || null,
-    subtitle: stream.profile?.subtitlePath ? (stream.profile.subtitleLanguage || '').slice(0, 3) : null,
-    season: stream.upstream?.season || null,
-    series: stream.title,
-  }));
-}
-
 export default router;
