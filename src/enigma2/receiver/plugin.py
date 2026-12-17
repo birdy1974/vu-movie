@@ -68,23 +68,23 @@ def epg_identity(ref):
 def validate_bouquets(data):
     # OpenPLi keys EPG by SID/TSID/ONID, ignoring type, namespace and URL.
     # Re-check before every import: another bouquet may have changed since push.
-    name = data.get('bouquetFile', '')
-    if not name.startswith('userbouquet.') or '/' in name or not name.endswith('.tv'):
-        raise RuntimeError('Invalid vu-movie bouquet name in EPG data.')
+    # The main bouquet plus one file per show+season (the season layout); the
+    # items are in the order main file, then season files.
+    names = data.get('bouquetFiles') or [data.get('bouquetFile', '')]
+    for name in names:
+        if not name.startswith('userbouquet.') or '/' in name or not name.endswith('.tv'):
+            raise RuntimeError('Invalid vu-movie bouquet name in EPG data.')
     own = dict((epg_identity(item['ref']), item['ref']) for item in data['items'])
     if None in own or len(own) != len(data['items']):
         raise RuntimeError('Duplicate or invalid vu-movie EPG identities.')
-    found = False
+    actual_by_file = {}
     for filename in os.listdir(BOUQUET_DIR):
         if not filename.startswith('userbouquet.') or not filename.endswith(('.tv', '.radio')):
             continue
         with io.open(os.path.join(BOUQUET_DIR, filename), 'r', encoding='utf-8') as handle:
             refs = [line.strip()[9:] for line in handle if line.startswith('#SERVICE ')]
-        if filename == name:
-            found = True
-            actual = [ref for ref in refs if epg_identity(ref) is not None]
-            if actual != [item['ref'] for item in data['items']]:
-                raise RuntimeError('The vu-movie bouquet changed since the EPG push; push the playlist again.')
+        if filename in names:
+            actual_by_file[filename] = [ref for ref in refs if epg_identity(ref) is not None]
             continue
         for ref in refs:
             key = epg_identity(ref)
@@ -95,8 +95,13 @@ def validate_bouquets(data):
             if len(other_parts) > 10 and len(own_parts) > 10 and other_parts[10] and other_parts[10] == own_parts[10]:
                 continue
             raise RuntimeError('EPG identity also used by %s; refusing to replace another service EPG.' % filename)
-    if not found:
+    if any(name not in actual_by_file for name in names):
         raise RuntimeError('The vu-movie bouquet is missing; push the playlist again.')
+    actual = []
+    for name in names:
+        actual.extend(actual_by_file[name])
+    if actual != [item['ref'] for item in data['items']]:
+        raise RuntimeError('The vu-movie bouquet changed since the EPG push; push the playlist again.')
 
 
 class Bridge(object):

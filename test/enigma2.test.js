@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   buildBouquet, patchBouquetsTv, encodeE2Url, serviceRef, status, testConnection, resetStatusCache, xmlTag,
-  cachedStatus, createFtpFileTransport, pushBouquet,
+  cachedStatus, createFtpFileTransport, pushBouquet, staleChildFiles,
 } from '../src/enigma2/index.js';
 import { getConfig } from '../src/core/config.js';
 import { getRecentLogs } from '../src/core/log.js';
@@ -38,13 +38,21 @@ test('buildBouquet writes NAME, entries, descriptions and season separators', ()
   assert.equal(bouquet.entries, 3);
   assert.equal(bouquet.fileName, 'userbouquet.vu-movie.tv');
   assert.ok(bouquet.text.startsWith('#NAME vu-movie (TV)'));
-  // Series as show → season → episodes, with real Enigma2 markers (1:64), the
-  // structure stalker-proxy-manager writes.
-  assert.ok(bouquet.text.includes('#SERVICE 1:64:0:0:0:0:0:0:0:0::Shōgun\n#DESCRIPTION Shōgun\n'));
-  assert.ok(bouquet.text.includes('#SERVICE 1:64:0:0:0:0:0:0:0:0::Shōgun - Season 1\n#DESCRIPTION Shōgun - Season 1\n'));
-  assert.equal(bouquet.markers, 2);
-  assert.equal((bouquet.text.match(/#DESCRIPTION/g) || []).length, 5, '3 services + 2 markers');
+  // Default layout: a season is a nested bouquet of its own — on the box
+  // vu-movie (TV) / Shōgun S01 / Shōgun S01E01 … (stalker-proxy-manager's
+  // season bouquets).
+  assert.equal(bouquet.layout, 'seasons');
+  assert.ok(bouquet.text.includes('#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-movie.shogun-s01.tv" ORDER BY bouquet\n#DESCRIPTION Shōgun S01\n'));
+  assert.equal(bouquet.children.length, 1);
+  assert.equal(bouquet.children[0].name, 'Shōgun S01');
+  assert.equal(bouquet.children[0].fileName, 'userbouquet.vu-movie.shogun-s01.tv');
+  assert.ok(bouquet.children[0].text.startsWith('#NAME Shōgun S01\n'));
+  assert.equal(bouquet.children[0].entries, 2);
+  assert.deepEqual(bouquet.fileNames, ['userbouquet.vu-movie.tv', 'userbouquet.vu-movie.shogun-s01.tv']);
+  assert.equal(bouquet.topLevel, 2, 'the movie and the season folder');
+  assert.equal((bouquet.text.match(/#DESCRIPTION/g) || []).length, 2);
   assert.ok(!bouquet.text.includes('#NAME ──'), 'no second #NAME lines');
+  assert.ok(bouquet.fullText.includes('# ── userbouquet.vu-movie.shogun-s01.tv ──'), 'the preview shows every file');
   assert.ok(bouquet.bouquetsLine.includes('userbouquet.vu-movie.tv'));
 });
 
@@ -346,14 +354,22 @@ test('bouquet push uses FTP for files, preserves bouquets.tv, then reloads throu
     read: (name, knownNames) => new Set(knownNames).has(name) ? files.get(name) : null,
     writeAtomic: (name, content) => { files.set(name, content); },
   };
+  files.set('userbouquet.vu-movie.gone-s03.tv', '#NAME Gone S03\n');
+  const removed = [];
+  fileTransport.remove = (name) => { removed.push(name); files.delete(name); };
   const result = await pushBouquet([
     { title: 'Fixture movie', url: 'http://nas:8080/s/token/fixture.ts' },
+    { title: 'Trinity S01E01', series: 'Trinity', kind: 'series', season: 1, episode: 1, url: 'http://nas:8080/s/token/t11.ts' },
   ], { name: 'vu-movie' }, { fileTransport });
 
   assert.equal(result.ok, true);
   assert.equal(result.transport, 'ftp');
   assert.equal(result.reloadOk, true);
   assert.equal(result.verified, 1);
+  assert.ok(files.get('userbouquet.vu-movie.trinity-s01.tv').includes('Trinity S01E01'), 'the season file is uploaded');
+  assert.ok(files.get('userbouquet.vu-movie.tv').includes('FROM BOUQUET "userbouquet.vu-movie.trinity-s01.tv"'), 'the main file nests it');
+  assert.ok(!files.get('bouquets.tv').includes('trinity-s01'), 'only the main bouquet goes into bouquets.tv');
+  assert.deepEqual(removed, ['userbouquet.vu-movie.gone-s03.tv'], 'a season file this push no longer writes is removed');
   assert.equal(files.get('bouquets.tv.spm-backup'), foreign, 'the old index is retained as a restore point');
   assert.ok(files.get('bouquets.tv').includes('userbouquet.favourites.tv'), 'foreign bouquets remain in the index');
   assert.ok(files.get('bouquets.tv').includes('userbouquet.vu-movie.tv'), 'the new bouquet is added');
@@ -383,18 +399,51 @@ test('FTP disabled reports the real upload requirement instead of probing unsupp
   assert.equal(calls, 0, 'the obsolete /web/upload and /file?action=upload requests are not made');
 });
 
-test('bouquet: a show is one block (seasons in playlist order, episodes by number) wherever its episodes sit; movies keep their place', () => {
-  const bouquet = buildBouquet({
-    name: 'vu-movie', serviceType: 5002,
-    entries: [
+const MIXED = [
       { title: 'Dune', year: 2024, url: 'http://nas/s/a.ts' },
       { title: 'The Wire S01E02', series: 'The Wire', kind: 'series', season: 1, episode: 2, url: 'http://nas/s/w12.ts' },
       { title: 'Heat', year: 1995, url: 'http://nas/s/h.ts' },
       { title: 'The Wire S01E01', series: 'The Wire', kind: 'series', season: 1, episode: 1, url: 'http://nas/s/w11.ts', subtitle: 'nld' },
       { title: 'The Wire S02E01', series: 'The Wire', kind: 'series', season: 2, episode: 1, url: 'http://nas/s/w21.ts' },
       { title: 'Lost S01E01', series: 'Lost', kind: 'series', season: 1, episode: 1, url: 'http://nas/s/l11.ts' },
-    ],
-  });
+];
+
+test('seasons layout: vu-movie (TV) / Show S01 / Show S01E01 — one nested bouquet per show+season, where the show first appears', () => {
+  const bouquet = buildBouquet({ name: 'vu-movie', serviceType: 5002, entries: MIXED });
+  const mainNames = bouquet.text.split('\n').filter((line) => line.startsWith('#DESCRIPTION')).map((line) => line.slice(13));
+  assert.deepEqual(mainNames, ['Dune (2024)', 'The Wire S01', 'The Wire S02', 'Heat (1995)', 'Lost S01']);
+  assert.deepEqual(bouquet.children.map((child) => [child.name, child.fileName, child.entries]), [
+    ['The Wire S01', 'userbouquet.vu-movie.the-wire-s01.tv', 2],
+    ['The Wire S02', 'userbouquet.vu-movie.the-wire-s02.tv', 1],
+    ['Lost S01', 'userbouquet.vu-movie.lost-s01.tv', 1],
+  ]);
+  const s1 = bouquet.children[0].text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
+  assert.deepEqual(s1, ['The Wire S01E01 [nld]', 'The Wire S01E02'], 'episodes by number');
+  assert.ok(bouquet.children[0].text.startsWith('#NAME The Wire S01\n'));
+  assert.ok(bouquet.text.split('\n').some((line) => line === '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-movie.the-wire-s01.tv" ORDER BY bouquet'));
+  assert.equal(bouquet.entries, 6);
+  assert.equal(bouquet.markers, 0);
+  assert.equal(bouquet.topLevel, 5);
+  assert.deepEqual(bouquet.services.map((item) => item.entry.title), ['Dune', 'Heat', 'The Wire S01E01', 'The Wire S01E02', 'The Wire S02E01', 'Lost S01E01'], 'main file first, then the season files — the EPG order');
+  assert.ok(!bouquet.text.includes('1:64:'), 'no markers in this layout');
+  // Two shows with the same slug get distinct files.
+  const twins = buildBouquet({ name: 'vu-movie', entries: [
+    { title: 'Twin S01E01', series: 'Twin', kind: 'series', season: 1, episode: 1, url: 'http://nas/s/a.ts' },
+    { title: 'Twin! S01E01', series: 'Twin!', kind: 'series', season: 1, episode: 1, url: 'http://nas/s/b.ts' },
+  ] });
+  assert.deepEqual(twins.children.map((child) => child.fileName), ['userbouquet.vu-movie.twin-s01.tv', 'userbouquet.vu-movie.twin-s01-2.tv']);
+});
+
+test('staleChildFiles: our season files that this push no longer writes, nothing else', () => {
+  const bouquet = buildBouquet({ name: 'vu-movie', entries: MIXED });
+  const onBox = new Set(['bouquets.tv', 'userbouquet.favourites.tv', 'userbouquet.vu-movie.tv', 'userbouquet.vu-movie.lost-s01.tv', 'userbouquet.vu-movie.lost-s02.tv', 'userbouquet.vu-movie-old.x.tv', 'userbouquet.vu-movie.the-wire-s01.tv']);
+  assert.deepEqual(staleChildFiles(onBox, bouquet), ['userbouquet.vu-movie.lost-s02.tv']);
+});
+
+test('markers layout: a show is one block (seasons in playlist order, episodes by number) wherever its episodes sit; movies keep their place', () => {
+  const bouquet = buildBouquet({ name: 'vu-movie', serviceType: 5002, entries: MIXED, layout: 'markers' });
+  assert.equal(bouquet.children.length, 0);
+  assert.deepEqual(bouquet.fileNames, ['userbouquet.vu-movie.tv']);
   const names = bouquet.text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
   assert.deepEqual(names, [
     'Dune (2024)',

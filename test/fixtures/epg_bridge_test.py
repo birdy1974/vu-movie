@@ -113,6 +113,34 @@ class BridgeTests(unittest.TestCase):
         self.assertIn('changed since', self.status()['message'])
         self.assertFalse(self.importer.running)
 
+    def test_season_bouquet_files_are_ours(self):
+        # The seasons layout: episodes live in nested season files listed in
+        # bouquetFiles; they are our files (not a collision) and their refs are
+        # validated in file order after the main file.
+        movie = '5002:0:1:0001:0000:0000:0:0:0:0:http%3a//nas/movie:Movie'
+        ep1 = '5002:0:1:0002:0000:0000:0:0:0:0:http%3a//nas/t11:Trinity S01E01'
+        ep2 = '5002:0:1:0003:0000:0000:0:0:0:0:http%3a//nas/t12:Trinity S01E02'
+        with open(os.path.join(self.tmp.name, 'userbouquet.vu-movie.tv'), 'w') as f:
+            f.write('#SERVICE ' + movie + '\n#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-movie.trinity-s01.tv" ORDER BY bouquet\n')
+        with open(os.path.join(self.tmp.name, 'userbouquet.vu-movie.trinity-s01.tv'), 'w') as f:
+            f.write('#NAME Trinity S01\n#SERVICE ' + ep1 + '\n#SERVICE ' + ep2 + '\n')
+        items = [{'id': 'm', 'ref': movie, 'title': 'Movie', 'plot': 'p'}, {'id': 'e1', 'ref': ep1, 'title': 'Trinity S01E01', 'plot': 'p'}, {'id': 'e2', 'ref': ep2, 'title': 'Trinity S01E02', 'plot': 'p'}]
+        with open(bridge.DATA, 'w') as f:
+            json.dump({'version': 1, 'requestId': 'seasons', 'bouquetFile': 'userbouquet.vu-movie.tv', 'bouquetFiles': ['userbouquet.vu-movie.tv', 'userbouquet.vu-movie.trinity-s01.tv'], 'items': items}, f)
+        with open(bridge.REQUEST, 'w') as f: json.dump({'id': 'seasons'}, f)
+        self.worker.tick()
+        self.assertEqual(self.status()['state'], 'importing', self.status())
+        self.assertTrue(self.importer.running)
+        # A season file that changed since the push blocks the import.
+        self.importer.running = False
+        with open(os.path.join(self.tmp.name, 'userbouquet.vu-movie.trinity-s01.tv'), 'w') as f: f.write('#SERVICE ' + ep1 + '\n')
+        with open(bridge.DATA, 'w') as f:
+            json.dump({'version': 1, 'requestId': 'seasons2', 'bouquetFile': 'userbouquet.vu-movie.tv', 'bouquetFiles': ['userbouquet.vu-movie.tv', 'userbouquet.vu-movie.trinity-s01.tv'], 'items': items}, f)
+        with open(bridge.REQUEST, 'w') as f: json.dump({'id': 'seasons2'}, f)
+        self.worker.tick()
+        self.assertEqual(self.status()['state'], 'error')
+        self.assertIn('changed since', self.status()['message'])
+
     def test_incomplete_data_waits(self):
         self.publish('one')
         with open(bridge.REQUEST, 'w') as f: json.dump({'id':'two'}, f)

@@ -455,6 +455,13 @@ export const DEFAULTS = {
      */
     autoPush: String(process.env.ENIGMA2_AUTO_PUSH || 'false').toLowerCase() === 'true',
     autoPushDelaySec: Number(process.env.ENIGMA2_AUTO_PUSH_DELAY_SEC || 5),
+    /**
+     * How series are laid out on the box: `seasons` (default) = one nested
+     * bouquet per show + season — `vu-movie (TV) / Trinity S01 / Trinity
+     * S01E01` — like stalker-proxy-manager's season bouquets; `markers` = one
+     * file with show / season marker lines above the episodes.
+     */
+    seriesLayout: ['seasons', 'markers'].includes(String(process.env.ENIGMA2_SERIES_LAYOUT || '').toLowerCase()) ? String(process.env.ENIGMA2_SERIES_LAYOUT).toLowerCase() : 'seasons',
   },
   /**
    * The Playlist tab's ordered list of streams.
