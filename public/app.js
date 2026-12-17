@@ -3978,10 +3978,11 @@ const SETTINGS_SECTIONS = [
     ],
   },
   {
-    key: 'playlist', title: 'Playlist availability',
+    key: 'playlist', title: 'Playlist availability & watched items',
     fields: [
       ['autoCheckEnabled', 'bool'], ['autoCheckIntervalMinutes', 'number'], ['autoRepairEnabled', 'bool'],
       ['prewarmEnabled', 'bool'], ['prewarmTrustMinutes', 'number'],
+      ['autoRemoveWatched', 'bool'], ['autoRemoveWatchedDelaySec', 'number'], ['watchedPercent', 'number'],
     ],
   },
   {
@@ -4092,6 +4093,10 @@ const SETTINGS_LABELS = {
   'playlist.prewarmEnabled': ['Keep-warm (prepare before playback)', 'Continuously prove every enabled playlist item in the background — and repair it before you watch — so playback on the Enigma2 box or in VLC starts instantly instead of probing (or re-resolving for minutes) after you press play. The Playlist tab also has a manual “prepare for playback” button; that works either way.'],
   'playlist.prewarmTrustMinutes': ['Ready-trust window (min)', 'How long one successful check is trusted at playback without re-probing (2–240; default 30). Keep-warm re-proves shortly before the window — or a signed link’s own expiry — runs out. If a trusted link dies mid-window anyway, the failed session forgets the proof and the next play re-checks.'],
 
+  'playlist.autoRemoveWatched': ['Remove watched items', 'A movie or episode whose play head reached the watched share below leaves the Playlist by itself once it stopped playing (every output follows; the Enigma2 bouquet with Auto push). The stream stays in the library and the title is listed under Watched as “watched”. An episode is removed on its own; the rest of the season stays.'],
+  'playlist.autoRemoveWatchedDelaySec': ['Grace period (s)', 'Seconds to wait after the session ended before the item is removed, 0–3600 (default 60) — zapping away and straight back does not lose it.'],
+  'playlist.watchedPercent': ['Watched at (%)', 'A title counts as seen once its furthest play head reached this share of the length (default 75). Used for the Watched tab, the Watcharr “finished” push and the automatic removal.'],
+
   'playlist.xtreamUsername': ['Username', 'Account name for the Xtream catalogue, “vumovie” by default. Letters, digits and . _ - ~ ! $ * + , ; : @ are safe — the account is part of the playback URL.'],
   'playlist.xtreamPassword': ['Password', 'Password the Xtream app sends. Leave it empty to keep using the playlist token as the password. Shown masked; leave it untouched to keep the current one. Changing it invalidates the links already saved in your IPTV app.'],
 
@@ -4183,6 +4188,31 @@ async function renderAutoPushStatus() {
     out.textContent = autoPushStatusText(data);
   } catch (error) {
     out.textContent = `automatic push: ${error.message}`;
+  }
+}
+
+/** Status line under the Playlist settings card: what the watched-removal did last. */
+function autoRemoveStatusText(status) {
+  if (!status) return 'watched removal: status unavailable';
+  const when = (iso) => String(iso || '').slice(0, 16).replace('T', ' ');
+  const parts = [status.enabled
+    ? `watched removal on — a title seen past ${status.watchedPercent}% leaves the playlist ${status.delaySec ? `${status.delaySec} s after` : 'as soon as'} it stopped playing`
+    : 'watched removal off — seen titles stay in the playlist (they are still tagged ✓ seen)'];
+  if (status.pending?.length) parts.push(`waiting: ${status.pending.map((entry) => entry.title || entry.streamId).join(', ')}`);
+  const last = status.last;
+  if (last) parts.push(last.ok ? `last removed ${when(last.at)}: ${last.title} (${last.percent}%)` : `last attempt ${when(last.at)} failed: ${last.error}`);
+  else if (status.enabled) parts.push('nothing removed yet this run');
+  if (status.counters?.removed) parts.push(`${status.counters.removed} removed since start`);
+  return parts.join(' · ');
+}
+
+async function renderAutoRemoveStatus() {
+  const out = $('#autoremove-status');
+  if (!out) return;
+  try {
+    out.textContent = autoRemoveStatusText(await api('/api/playlist/autoremove', { silent: true }));
+  } catch (error) {
+    out.textContent = `watched removal: ${error.message}`;
   }
 }
 
@@ -4363,19 +4393,23 @@ async function loadSettings() {
           const inputType = type === 'password' ? 'password' : type === 'number' ? 'number' : 'text';
           const constraints = section.key !== 'playlist' ? ''
             : key === 'autoCheckIntervalMinutes' ? ' min="15" max="10080" step="15"'
-            : key === 'prewarmTrustMinutes' ? ' min="2" max="240" step="1"' : '';
+            : key === 'prewarmTrustMinutes' ? ' min="2" max="240" step="1"'
+            : key === 'autoRemoveWatchedDelaySec' ? ' min="0" max="3600" step="10"'
+            : key === 'watchedPercent' ? ' min="1" max="100" step="1"' : '';
           return `<div class="field" data-set-field="${id}"><label for="${id}">${escapeHtml(label)} ${tip(hint)}</label><input id="${id}" type="${inputType}"${constraints} value="${escapeHtml(value ?? '')}"></div>`;
         }).join('')}
         </div>
         ${section.key === 'xtream' ? xtreamAccountNote(source) : ''}
         ${section.key === 'watcharr' ? watcharrTools() : ''}
         ${section.key === 'enigma2' ? enigma2AutoPushTools() : ''}
+        ${section.key === 'playlist' ? '<div class="mut" id="autoremove-status" role="status" aria-live="polite" style="margin-top:8px">…</div>' : ''}
       </div>`;
     }).join('');
     wireWatcharrTools();
     renderWatcharrStatus().catch(() => {});
     wireAutoPushTools();
     renderAutoPushStatus().catch(() => {});
+    renderAutoRemoveStatus().catch(() => {});
     const hint = $('#settings-hint');
     if (hint) hint.textContent = `${SETTINGS_SECTIONS.length} section(s) loaded from /api/config`;
   } catch (error) {
@@ -4431,6 +4465,7 @@ async function saveSettings() {
   toast('Settings saved to /config/vumovie.json', 'ok');
   if (patch.watcharr) setTimeout(() => renderWatcharrStatus().catch(() => {}), 400);
   if (patch.enigma2 || patch.playlist) setTimeout(() => renderAutoPushStatus().catch(() => {}), 400);
+  if (patch.playlist) setTimeout(() => renderAutoRemoveStatus().catch(() => {}), 400);
   if (loginTouched) {
     if (loginAfter && passwordAfter) toast(`Login “${loginAfter}” is active now — the browser asks for it on the next request`, 'warn', 10000);
     else if (loginAfter) toast(`No password set, so the login stays off — the UI is open on the LAN. Add a password to switch “${loginAfter}” on.`, 'warn', 10000);

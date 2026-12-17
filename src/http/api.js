@@ -42,6 +42,7 @@ import { ensureStreamPlot, rememberEnrichedPlot } from '../metadata/plots.js';
 import * as discovery from '../metadata/discovery.js';
 import * as playlist from '../playlist/index.js';
 import * as autopush from '../playlist/autopush.js';
+import * as autoremove from '../playlist/autoremove.js';
 import { partitionKnown } from '../playlist/history.js';
 import * as watcharr from '../integrations/watcharr.js';
 import { reconfigurePlaylistMaintenance, kickPlaylistPrewarm } from '../playlist/maintenance.js';
@@ -334,7 +335,7 @@ router.put('/config', wrap(async (req, res) => {
   saveConfig(patch);
   if (patch.app?.logLevel) setLogLevel(patch.app.logLevel);
   if (patch.enigma2) enigma2.resetStatusCache();
-  if (patch.playlist) reconfigurePlaylistMaintenance();
+  if (patch.playlist) { reconfigurePlaylistMaintenance(); autoremove.start(); }
   if (patch.watcharr) watcharr.reconfigure();
   // Auto push just switched on, or something that changes the bouquet itself
   // (player, bouquet or playlist name): the receiver gets the current list.

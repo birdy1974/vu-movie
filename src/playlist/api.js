@@ -36,6 +36,7 @@ import * as enigma2 from '../enigma2/index.js';
 import { readPlaylistEpgStatus } from '../enigma2/epg.js';
 import { publishPlaylist, bouquetEntries } from './publish.js';
 import * as autopush from './autopush.js';
+import * as autoremove from './autoremove.js';
 import { publicPosterUrl } from '../http/poster-proxy.js';
 import { OUTPUT_LABELS, OUTPUT_TYPES, requestAbortSignal } from '../http/api.js';
 import * as playlist from './index.js';
@@ -776,6 +777,11 @@ router.post('/enigma2', wrap(async (req, res) => {
 /** The automatic push (Settings → Enigma2 → Auto push): state, last result, pending. */
 router.get('/autopush', (req, res) => {
   res.json({ ok: true, ...autopush.status() });
+});
+
+/** Watched → removed by itself: setting, grace period, what is pending, the last removal. */
+router.get('/autoremove', (req, res) => {
+  res.json({ ok: true, ...autoremove.status() });
 });
 
 /** Read the helper's latest acknowledgement; no claim of completion on upload. */

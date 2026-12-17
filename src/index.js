@@ -27,6 +27,7 @@ import browser from './scrapers/browser.js';
 import { loadSources } from './scrapers/registry.js';
 import { startPlaylistMaintenance, stopPlaylistMaintenance, startEphemeralSweep, stopEphemeralSweep } from './playlist/maintenance.js';
 import * as autopush from './playlist/autopush.js';
+import * as autoremove from './playlist/autoremove.js';
 import * as watcharr from './integrations/watcharr.js';
 
 process.env.APP_VERSION = process.env.APP_VERSION || '1.0.0';
@@ -120,6 +121,7 @@ async function main() {
   });
   startPlaylistMaintenance();
   if (autopush.start()) log.info('enigma2', 'automatic bouquet push enabled — the receiver follows every playlist change', { delaySec: autopush.settings().delaySec });
+  if (autoremove.start()) log.info('playlist', 'watched items leave the playlist by themselves', { watchedPercent: autoremove.settings().watchedPercent, delaySec: autoremove.settings().delaySec });
   if (watcharr.start()) log.info('watcharr', 'two-way sync enabled', { url: watcharr.settings().url, everyMinutes: watcharr.settings().syncIntervalMinutes });
 
   // ---- graceful shutdown ----
@@ -143,6 +145,7 @@ async function main() {
     setTimeout(() => process.exit(0), 9000).unref();
     stopPlaylistMaintenance();
     autopush.stop();
+    autoremove.stop();
     stopEphemeralSweep();
     watcharr.stop();
     const jobsCancelled = cancelAllJobs();

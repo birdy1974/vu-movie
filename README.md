@@ -217,6 +217,18 @@ permissions, Container Manager project import, firewall, where the data lives).
   nobody reads, so a pause does not advance the play head. Not measured: the *direct upstream link* (it never
   touches the app) and the length of a movie ffprobe could not read (the row
   then says *played 93 min*, never *seen*).
+* **Seen → out of the playlist, by itself.** A movie or episode that is seen
+  (play head past `watchedPercent`) is removed from the playlist once it has
+  **stopped playing** — the relay session ended and, after a grace period of
+  `playlist.autoRemoveWatchedDelaySec` (60 s; zapping away and straight back
+  does not lose it), no session is playing it. On by default; **Settings →
+  Playlist availability & watched items → Remove watched items** or
+  `PLAYLIST_AUTO_REMOVE_WATCHED=false` turns it off, the watched share and the
+  grace period sit next to it. Every output follows (the Enigma2 bouquet with
+  *Auto push*); the stream stays in the library, the title is listed under
+  Watched with reason *watched* and tagged in Search like any removed title.
+  An episode goes on its own — the rest of its season stays. Status under
+  `GET /api/playlist/autoremove` and on the Settings card.
 * **Watcharr two-way sync** (Settings → Watcharr). A self-hosted
   [Watcharr](https://github.com/sbondCo/Watcharr) keeps the one watched list
   for everything you see; vu-movie talks to it with the same login the web UI
