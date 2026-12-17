@@ -1881,17 +1881,29 @@ async function addEpisodeBestToPlaylist(season, episode, button = null) {
     || group.candidates[0];
   if (button) button.disabled = true;
   try {
-    await addCandidateToPlaylist(-1, { candidate: best, season, episode, button });
+    const stream = await addCandidateToPlaylist(-1, { candidate: best, season, episode, button });
+    if (stream) group.inPlaylist = true;
+    return stream;
   } finally {
     renderSeriesCandidates();
   }
 }
 
+function addSeasonBest(season) {
+  return addSeasonToPlaylist(state.series, season, {
+    renderPicker: renderSeriesPicker,
+    renderCandidates: renderSeriesCandidates,
+    loadSelected: loadSelectedEpisodes,
+    addBest: (s, e) => addEpisodeBestToPlaylist(s, e),
+  });
+}
+
 /* ---------------- series picker: seasons → episodes → formats ----------------
  *
  * Movies keep the flat format list. A series instead gets, just above the
- * Formats area, one card per season with episode checkboxes (plus "all"
- * toggles), and the Formats area becomes:
+ * Formats area, one card per season — the season is the unit that is picked
+ * (one checkbox selects all its episodes; "+ add season" resolves them and
+ * adds the best format of each) — and the Formats area becomes:
  *
  *   1. a quality-first matrix — one row per quality with episode coverage
  *      (the seasons × episodes × formats combination that keeps the list
@@ -1927,6 +1939,8 @@ function abortSeriesLoads() {
 function newSeriesState(selection) {
   return {
     key: selection.key,
+    title: selection.title || '',
+    year: selection.year || null,
     source: 'loading',
     seasons: [],
     subjectId: selection.movieboxSubjectId || null,
@@ -2185,25 +2199,81 @@ function renderSeriesPicker() {
  * are identical on both tabs on purpose: the listeners live on different
  * containers (#sel-seasons vs #mob-formats), so there is no cross-talk.
  */
+/** Which episodes of this show the playlist already has (by show title + season + episode). */
+function markEpisodesInPlaylist(series, groups) {
+  const show = String(series.title || '').trim().toLowerCase();
+  if (!show) return;
+  const have = new Set(VMPlaylist.items()
+    .filter((item) => item.group && String(item.group.show || '').trim().toLowerCase() === show)
+    .map((item) => `${item.group.season}:${item.group.episode}`));
+  for (const group of groups) {
+    if (have.has(`${group.season}:${group.episode}`)) group.inPlaylist = true;
+  }
+}
+
 function seasonCardMarkup(series, entry) {
   const groups = (entry.episodes || []).map((ep) => series.episodes.get(seriesKey(entry.season, ep.episode))).filter(Boolean);
+  markEpisodesInPlaylist(series, groups);
   const selected = groups.filter((group) => group.selected).length;
+  const loaded = groups.filter((group) => group.status === 'done' && (group.candidates || []).length).length;
+  const loading = groups.filter((group) => group.status === 'loading').length;
+  const inPlaylist = groups.filter((group) => group.inPlaylist).length;
   const collapsed = series.collapsed.has(entry.season);
-  return `<div class="season-card" data-season-card="${entry.season}">
+  const busy = series.addingSeason === entry.season;
+  // The season is the unit: one checkbox selects it whole (there is no
+  // per-episode pick — a season in the playlist means all of its episodes),
+  // the pills only show what happened to each episode.
+  const status = inPlaylist === groups.length && groups.length
+    ? tag('in playlist', 'ok')
+    : inPlaylist ? tag(`${inPlaylist}/${groups.length} in playlist`, 'warn') : '';
+  return `<div class="season-card${selected && selected === groups.length ? ' on' : ''}" data-season-card="${entry.season}">
     <div class="season-card-head">
-      <label class="season-check"><input type="checkbox" data-season-check="${entry.season}"${selected && selected === groups.length ? ' checked' : ''} aria-label="select all of season ${entry.season}"> <b>${escapeHtml(entry.name || `Season ${entry.season}`)}</b></label>
-      <span class="mut">${selected}/${groups.length}</span>
-      <button type="button" class="btn sm ghost" data-season-all="${entry.season}">all</button>
-      <button type="button" class="btn sm ghost" data-season-none="${entry.season}">none</button>
+      <label class="season-check"><input type="checkbox" data-season-check="${entry.season}"${selected && selected === groups.length ? ' checked' : ''} aria-label="select season ${entry.season}"> <b>${escapeHtml(entry.name || `Season ${entry.season}`)}</b></label>
+      <span class="mut">${groups.length} episode(s)${loaded ? ` · ${loaded} loaded` : ''}${loading ? ` · ${loading} loading` : ''}</span>
+      ${status}
+      <button type="button" class="btn sm pri" data-season-add="${entry.season}" ${busy || !groups.length ? 'disabled' : ''} title="put the whole season in the playlist: resolve every episode and add its best playable format">${busy ? '… adding' : '+ add season'}</button>
       <button type="button" class="foldbtn" data-season-toggle="${entry.season}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? 'show' : 'hide'} episodes">${collapsed ? '▸' : '▾'}</button>
     </div>
     <div class="episode-pills${collapsed ? ' hide' : ''}">
-      ${groups.map((group) => `<label class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' ? ' busy' : ''}${group.seen ? ' seen' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.seen ? ' — seen (Watcharr)' : ''}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}">
-        <input type="checkbox" data-ep-check="${group.season}:${group.episode}"${group.selected ? ' checked' : ''}>
-        <span>E${String(group.episode).padStart(2, '0')}</span>
-      </label>`).join('') || '<span class="meta">no episodes listed</span>'}
+      ${groups.map((group) => `<span class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' ? ' busy' : ''}${group.status === 'error' ? ' failed' : ''}${group.seen ? ' seen' : ''}${group.inPlaylist ? ' added' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.seen ? ' — seen (Watcharr)' : ''}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}${group.status === 'error' ? ' — no format found' : ''}${group.inPlaylist ? ' — in the playlist' : ''}">
+        <span>E${String(group.episode).padStart(2, '0')}</span>${group.inPlaylist ? '<span aria-hidden="true">✓</span>' : ''}
+      </span>`).join('') || '<span class="meta">no episodes listed</span>'}
     </div>
   </div>`;
+}
+
+/**
+ * Put a whole season in the playlist: select it, resolve every episode that
+ * is not loaded yet, add the best playable format of each. Shared by the
+ * Search tab and the Mobile tab through the `fns` they pass in.
+ */
+async function addSeasonToPlaylist(series, season, fns) {
+  if (!series || series.addingSeason) return;
+  const number = Number(season);
+  const groups = [...series.episodes.values()].filter((group) => group.season === number);
+  if (!groups.length) return;
+  series.addingSeason = number;
+  for (const group of groups) group.selected = true;
+  fns.renderPicker();
+  fns.renderCandidates();
+  toast(`Season ${number}: resolving ${groups.length} episode(s)…`, 'info', 5000);
+  let added = 0;
+  let failed = 0;
+  try {
+    await fns.loadSelected({ announce: false });
+    for (const group of groups.sort((a, b) => a.episode - b.episode)) {
+      if (!(group.candidates || []).length) { failed += 1; continue; }
+      const stream = await fns.addBest(group.season, group.episode);
+      if (stream) { added += 1; group.inPlaylist = true; } else failed += 1;
+    }
+  } finally {
+    series.addingSeason = null;
+    fns.renderPicker();
+    fns.renderCandidates();
+  }
+  toast(added
+    ? `Season ${number}: ${added} episode(s) in the playlist${failed ? ` · ${failed} without a playable format` : ''}`
+    : `Season ${number}: no episode could be added`, added ? 'ok' : 'warn', 7000);
 }
 
 function updateSeriesSummary() {
@@ -2223,7 +2293,9 @@ function setSeasonSelection(season, selected) {
   const series = state.series;
   if (!series) return;
   for (const group of series.episodes.values()) {
-    if (group.season === Number(season)) group.selected = selected;
+    if (group.season !== Number(season)) continue;
+    group.selected = selected;
+    if (!selected && group.status === 'loading') { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
   }
   renderSeriesPicker();
   renderSeriesCandidates();
@@ -2379,7 +2451,7 @@ function renderSeriesCandidates() {
     return;
   }
   if (!selected.length) {
-    host.innerHTML = '<div class="meta">Tick episodes above — each one resolves on demand when expanded.</div>';
+    host.innerHTML = '<div class="meta">Tick a season above (or press “+ add season”) — its episodes resolve on demand when expanded.</div>';
     return;
   }
   const rows = seriesMatrixRows();
@@ -3015,24 +3087,10 @@ function wireFind() {
       setSeasonSelection(seasonCheck.dataset.seasonCheck, seasonCheck.checked);
       return;
     }
-    const epCheck = event.target.closest('[data-ep-check]');
-    if (epCheck) {
-      const [season, episode] = String(epCheck.dataset.epCheck).split(':').map(Number);
-      const group = state.series?.episodes.get(seriesKey(season, episode));
-      if (group) {
-        group.selected = epCheck.checked;
-        if (!epCheck.checked && group.status === 'loading') group.controller?.abort();
-        if (!epCheck.checked) { group.status = 'idle'; group.candidates = []; group.error = null; }
-      }
-      renderSeriesPicker();
-      renderSeriesCandidates();
-    }
   });
   $('#sel-seasons')?.addEventListener('click', (event) => {
-    const all = event.target.closest('[data-season-all]');
-    if (all) { setSeasonSelection(all.dataset.seasonAll, true); return; }
-    const none = event.target.closest('[data-season-none]');
-    if (none) { setSeasonSelection(none.dataset.seasonNone, false); return; }
+    const add = event.target.closest('[data-season-add]');
+    if (add) { addSeasonBest(add.dataset.seasonAdd); return; }
     const toggle = event.target.closest('[data-season-toggle]');
     if (toggle) {
       const season = Number(toggle.dataset.seasonToggle);
@@ -4533,10 +4591,8 @@ async function initMobile() {
       mobLoadSeriesEpisode(season, episode, { force: true });
       return;
     }
-    const seasonAll = event.target.closest('[data-season-all]');
-    if (seasonAll) { mobSetSeasonSelection(seasonAll.dataset.seasonAll, true); return; }
-    const seasonNone = event.target.closest('[data-season-none]');
-    if (seasonNone) { mobSetSeasonSelection(seasonNone.dataset.seasonNone, false); return; }
+    const seasonAdd = event.target.closest('[data-season-add]');
+    if (seasonAdd) { mobAddSeasonBest(seasonAdd.dataset.seasonAdd); return; }
     const seasonToggle = event.target.closest('[data-season-toggle]');
     if (seasonToggle) {
       const season = Number(seasonToggle.dataset.seasonToggle);
@@ -4561,19 +4617,6 @@ async function initMobile() {
     const seasonCheck = event.target.closest('[data-season-check]');
     if (seasonCheck) {
       mobSetSeasonSelection(seasonCheck.dataset.seasonCheck, seasonCheck.checked);
-      return;
-    }
-    const epCheck = event.target.closest('[data-ep-check]');
-    if (epCheck) {
-      const [season, episode] = String(epCheck.dataset.epCheck).split(':').map(Number);
-      const group = series.episodes.get(seriesKey(season, episode));
-      if (group) {
-        group.selected = epCheck.checked;
-        if (!epCheck.checked && group.status === 'loading') group.controller?.abort();
-        if (!epCheck.checked) { group.status = 'idle'; group.candidates = []; group.error = null; }
-      }
-      mobRenderSeriesPicker();
-      mobRenderSeriesCandidates();
     }
   });
   // Expanding an episode group resolves it on demand (first open only).
@@ -4595,6 +4638,11 @@ async function initMobile() {
   });
   $('#btn-mob-refresh')?.addEventListener('click', () => VMPlaylist.refresh().then(refreshMobile));
   $('#mob-list')?.addEventListener('change', (event) => {
+    const seasonSelect = event.target.closest('[data-mob-season-tpl]');
+    if (seasonSelect) {
+      VMPlaylist.assignSeasonTemplate(seasonSelect.dataset.mobSeasonTpl, seasonSelect.value).then(() => refreshMobile());
+      return;
+    }
     const select = event.target.closest('[data-mtpl]');
     if (!select) return;
     VMPlaylist.assignTemplate(select.dataset.mtpl, select.value).then(() => refreshMobile());
@@ -4617,6 +4665,23 @@ async function initMobile() {
     const rem = event.target.closest('[data-mob-remove]');
     if (rem) {
       VMPlaylist.removeItem(rem.dataset.mobRemove).then(() => refreshMobile());
+      return;
+    }
+    const seasonToggle = event.target.closest('[data-mob-season-toggle]');
+    if (seasonToggle) {
+      VMPlaylist.patchSeason(seasonToggle.dataset.mobSeasonToggle, { enabled: seasonToggle.dataset.enabled === '1' }).then(() => refreshMobile());
+      return;
+    }
+    const seasonPrepare = event.target.closest('[data-mob-season-prepare]');
+    if (seasonPrepare) {
+      VMPlaylist.prepareStreams(seasonPrepare.dataset.mobSeasonPrepare.split(',').filter(Boolean)).then(() => setTimeout(refreshMobile, 1600));
+      return;
+    }
+    const seasonRemove = event.target.closest('[data-mob-season-remove]');
+    if (seasonRemove) {
+      const line = VMPlaylist.lines().find((candidate) => candidate.kind === 'season' && candidate.key === seasonRemove.dataset.mobSeasonRemove);
+      if (!line || !window.confirm(`Remove “${line.show} · Season ${line.season}” (${line.items.length} episode(s)) from the playlist?`)) return;
+      api(`/api/playlist/groups/${encodeURIComponent(line.key)}`, { method: 'DELETE' }).then(() => VMPlaylist.refresh()).then(() => refreshMobile());
       return;
     }
   });
@@ -4910,7 +4975,7 @@ function renderMobSeriesSkeleton(full, sourceId) {
   const providerCount = new Set((full.entries || []).map((entry) => entry.sourceId)).size;
   host.innerHTML = `
     <div class="mob-head"><b>${escapeHtml(titleText(full))}</b>
-      <span class="meta">${escapeHtml(full.kind)} · ${sourceId ? `formats from ${escapeHtml(sourceName(sourceId))} only` : `formats from all ${providerCount} provider(s)`} · tick episodes below, expand one to load it</span></div>
+      <span class="meta">${escapeHtml(full.kind)} · ${sourceId ? `formats from ${escapeHtml(sourceName(sourceId))} only` : `formats from all ${providerCount} provider(s)`} · tick a season below (or “+ add season”), expand an episode to load it</span></div>
     <div id="mob-enriched" class="meta" style="margin:6px 0">loading TMDB/IMDb…</div>
     ${providerCount > 1 ? `<div class="row mob-provider-label">${providerChipsMarkup(full, { activeSource: sourceId, attr: 'data-mscope-provider', all: true })}</div>` : ''}
     <div class="series-picker">
@@ -4937,7 +5002,7 @@ async function mobLoadSeriesSeasons() {
   const full = state.mobile.group;
   if (!full || full.kind !== 'series') return;
   const subjectEntry = (full.entries || []).find((entry) => entry.movieboxSubjectId);
-  const series = newSeriesState({ key: full.key, movieboxSubjectId: subjectEntry?.movieboxSubjectId || null });
+  const series = newSeriesState({ key: full.key, title: full.title, year: full.year, movieboxSubjectId: subjectEntry?.movieboxSubjectId || null });
   state.mobile.series = series;
   const seq = ++series.seq;
   mobRenderSeriesCandidates();
@@ -5072,7 +5137,9 @@ function mobSetSeasonSelection(season, selected) {
   const series = state.mobile.series;
   if (!series) return;
   for (const group of series.episodes.values()) {
-    if (group.season === Number(season)) group.selected = selected;
+    if (group.season !== Number(season)) continue;
+    group.selected = selected;
+    if (!selected && group.status === 'loading') { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
   }
   mobRenderSeriesPicker();
   mobRenderSeriesCandidates();
@@ -5217,7 +5284,7 @@ function mobRenderSeriesCandidates() {
     return;
   }
   if (!selected.length) {
-    host.innerHTML = '<div class="meta">Tick episodes above — each one resolves on demand when expanded.</div>';
+    host.innerHTML = '<div class="meta">Tick a season above (or press “+ add season”) — its episodes resolve on demand when expanded.</div>';
     return;
   }
   const rows = seriesMatrixRows(mobSeriesLoadedEpisodes());
@@ -5281,10 +5348,21 @@ async function mobAddEpisodeBest(season, episode, button = null) {
     || group.candidates[0];
   if (button) button.disabled = true;
   try {
-    await mobAddSeriesCandidate(best, season, episode, button);
+    const stream = await mobAddSeriesCandidate(best, season, episode, button);
+    if (stream) group.inPlaylist = true;
+    return stream;
   } finally {
     mobRenderSeriesCandidates();
   }
+}
+
+function mobAddSeasonBest(season) {
+  return addSeasonToPlaylist(state.mobile.series, season, {
+    renderPicker: mobRenderSeriesPicker,
+    renderCandidates: mobRenderSeriesCandidates,
+    loadSelected: mobLoadSelectedEpisodes,
+    addBest: (s, e) => mobAddEpisodeBest(s, e),
+  });
 }
 
 /** Bulk add: one playlist item per episode for the given quality row. */
@@ -5323,7 +5401,36 @@ function refreshMobile() {
   if (!items.length) {
     host.innerHTML = '<div class="meta">the playlist is empty — search above and pick a format</div>';
   } else {
-    host.innerHTML = items.map((item) => {
+    // A season of a series is one line here too (the whole season on/off,
+    // one template, remove the season); the episodes are listed under it.
+    const seasonMarkup = (line) => {
+      const first = line.items[0] || {};
+      const poster = first.poster || '';
+      const on = line.items.filter((item) => item.enabled).length;
+      const templateIds = [...new Set(line.items.map((item) => item.templateId || ''))];
+      const current = templateIds.length === 1 ? templateIds[0] : '';
+      return `
+      <div class="mob-item mob-season" style="gap:10px">
+        ${poster ? `<img src="${escapeHtml(poster)}" alt="" style="width:48px;height:72px;object-fit:cover;border-radius:6px;flex-shrink:0" loading="lazy" onerror="this.remove()">` : '<div style="width:48px;height:72px;border-radius:6px;background:var(--card2);display:grid;place-items:center;flex-shrink:0">—</div>'}
+        <div class="mob-item-main">
+          <div class="mob-title">${escapeHtml(line.show)}${line.year ? ` <span class="mut">(${line.year})</span>` : ''} · Season ${line.season}</div>
+          <div class="meta">${line.items.length} episode(s) · ${on === line.items.length ? 'all on' : `${on}/${line.items.length} on`} ${templateIds.length > 1 ? tag('mixed templates', 'warn') : ''}</div>
+          <div class="meta">${line.items.map((item) => `E${item.episode || '?'}${item.enabled ? '' : ' (off)'}`).join(' · ')}</div>
+          <div class="row" style="margin-top:6px;gap:6px">
+            <button class="btn sm" data-mob-season-toggle="${escapeHtml(line.key)}" data-enabled="${on === line.items.length ? '0' : '1'}" title="${on === line.items.length ? 'disable' : 'enable'} every episode">${on === line.items.length ? '⏸ season off' : '▶ season on'}</button>
+            <button class="btn sm" data-mob-season-prepare="${escapeHtml(line.items.map((item) => item.streamId).join(','))}" title="prepare every episode now">🔥 prepare</button>
+            <button class="btn sm ghost" data-mob-season-remove="${escapeHtml(line.key)}" title="remove the whole season from the playlist">⊖</button>
+          </div>
+        </div>
+        <select class="mob-tpl" data-mob-season-tpl="${escapeHtml(line.key)}" aria-label="FFmpeg template for ${escapeHtml(line.show)} season ${line.season}" title="FFmpeg template (all episodes)">
+          <option value="">${templateIds.length > 1 ? 'mixed' : 'guided builder'}</option>
+          ${VMPlaylist.templates().map((tpl) => `<option value="${escapeHtml(tpl.id)}"${current === tpl.id ? ' selected' : ''}>${escapeHtml(tpl.name)}</option>`).join('')}
+        </select>
+      </div>`;
+    };
+    host.innerHTML = VMPlaylist.lines().map((line) => {
+      if (line.kind === 'season') return seasonMarkup(line);
+      const item = line.item;
       const poster = item.poster || '';
       const watchUrl = item.urls?.watch || '';
       const tsUrl = item.urls?.ts || '';

@@ -143,6 +143,9 @@ pre{background:#080c13;border:1px solid var(--line);border-radius:10px;padding:1
 .ep-pill{display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border:1px solid var(--line);
   border-radius:999px;background:var(--card);color:var(--mut);font-size:11px;cursor:pointer;user-select:none}
 .ep-pill input{position:absolute;opacity:0;width:0;height:0}
+.ep-pill.failed{border-color:color-mix(in srgb,var(--err) 60%,transparent);color:var(--err)}
+.ep-pill.added{border-color:color-mix(in srgb,var(--ok) 60%,transparent)}
+.season-card.on{border-color:color-mix(in srgb,var(--acc) 55%,var(--line))}
 .ep-pill:hover{border-color:var(--acc);color:var(--fg)}
 .ep-pill.on{border-color:var(--acc);background:rgba(14,165,233,.13);color:#fff}
 .ep-pill.loaded{box-shadow:inset 0 -2px 0 rgba(52,211,153,.55)}
@@ -426,6 +429,12 @@ tr.row-off td{opacity:.55}
 .pl-row{display:flex;gap:10px;align-items:center;padding:10px 12px;border:1px solid var(--line);border-radius:12px;
   background:var(--card);min-width:0;flex-wrap:wrap}
 .pl-row.off{opacity:.62}
+.pl-row.pl-season{border-color:color-mix(in srgb,var(--acc) 35%,var(--line));background:color-mix(in srgb,var(--acc) 4%,var(--card))}
+.pl-row.pl-season.partial{opacity:.85}
+.pl-expand{background:none;border:0;color:var(--acc);font-size:14px;cursor:pointer;padding:0 4px 0 0;line-height:1}
+.pl-episodes{display:flex;flex-direction:column;gap:6px;margin:-4px 0 4px 34px;padding-left:10px;border-left:2px solid color-mix(in srgb,var(--acc) 35%,transparent)}
+.pl-episodes .pl-row{cursor:default;padding:6px 10px}
+.pl-episodes .pl-row .pl-order{width:28px;text-align:left}
 .pl-row.dragging{opacity:.5}
 .pl-row.drop-before{box-shadow:inset 0 3px 0 -1px var(--acc)}
 .pl-row.drop-after{box-shadow:inset 0 -3px 0 -1px var(--acc)}

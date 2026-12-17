@@ -44,12 +44,20 @@ export function assertNoExternalEpgCollisions(items, bouquet, receiver) {
 
 /** Use the actual generated service references, not a second approximation. */
 export function epgItems(entries, bouquet) {
-  const refs = bouquet.text.split('\n').filter((line) => line.startsWith('#SERVICE ')).map((line) => line.slice(9));
-  const selected = entries.filter((entry) => entry?.url);
-  if (refs.length !== selected.length) throw new Error('bouquet and EPG entries do not match');
+  // The bouquet writes series as show/season blocks, so its order is not the
+  // playlist order: take the pairs it recorded. Markers (1:64:…) are not
+  // services and get no EPG. Older callers hand in a bouquet without
+  // `services`; for those the lines are paired with the entries by index.
+  const pairs = Array.isArray(bouquet.services)
+    ? bouquet.services.map((item) => [item.ref, item.entry])
+    : (() => {
+      const refs = bouquet.text.split('\n').filter((line) => line.startsWith('#SERVICE ') && !line.startsWith('#SERVICE 1:64:')).map((line) => line.slice(9));
+      const selected = entries.filter((entry) => entry?.url);
+      if (refs.length !== selected.length) throw new Error('bouquet and EPG entries do not match');
+      return refs.map((ref, index) => [ref, selected[index]]);
+    })();
   const ids = new Set();
-  return selected.map((entry, index) => {
-    const ref = refs[index];
+  return pairs.map(([ref, entry]) => {
     const key = epgIdentity(ref);
     if (!key) throw new Error('invalid bouquet service reference for EPG');
     if (ids.has(key)) throw new Error(`duplicate bouquet EPG identity ${key}; EPG mapping cannot be safely published`);

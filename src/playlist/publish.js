@@ -38,12 +38,10 @@ export async function bouquetEntries(baseUrl) {
     // the scraper's description; `streamId` lets a push-time lookup store its find.
     plot: storedPlot(stream),
     streamId: stream.id,
-    kind: stream.kind || 'movie',
     imdbId: stream.payload?.meta?.imdbId || null,
     tmdbId: stream.payload?.meta?.tmdbId || null,
     subtitle: stream.profile?.subtitlePath ? (stream.profile.subtitleLanguage || '').slice(0, 3) : null,
-    season: stream.upstream?.season || null,
-    series: stream.title,
+    ...playlist.bouquetSeriesFields(stream),
   }));
 }
 

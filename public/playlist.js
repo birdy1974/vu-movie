@@ -18,6 +18,30 @@ const VMPlaylist = (() => {
   let searchSeq = 0;
 
   const items = () => state.playlist.items || [];
+
+  /**
+   * What the Playlist tab shows: one line per movie, one line per *season* of
+   * a series (its episodes are inside, in episode order — the server keeps
+   * them together). `[{ kind:'item', item } | { kind:'season', key, show, season, year, items }]`
+   */
+  function lines() {
+    const out = [];
+    const seasons = new Map();
+    for (const item of items()) {
+      const group = item.group;
+      if (!group?.key) { out.push({ kind: 'item', item, id: String(item.streamId) }); continue; }
+      if (!seasons.has(group.key)) {
+        const line = { kind: 'season', id: `season:${group.key}`, key: group.key, show: group.show, season: group.season, year: item.year || null, items: [] };
+        seasons.set(group.key, line);
+        out.push(line);
+      }
+      seasons.get(group.key).items.push(item);
+    }
+    return out;
+  }
+  const lineIds = (line) => (line.kind === 'season' ? line.items.map((item) => String(item.streamId)) : [line.id]);
+  /** Season lines the user opened to see the episodes. */
+  const expanded = () => (state.playlist.expandedSeasons ||= new Set());
   const templates = () => state.playlist.templates || [];
   const urls = () => state.playlist.urls || null;
   const itemFor = (streamId) => items().find((item) => String(item.streamId) === String(streamId)) || null;
@@ -144,6 +168,47 @@ const VMPlaylist = (() => {
     }
     renderTab();
     toast(enabled ? 'Whole playlist enabled' : 'Whole playlist disabled', 'info', 4000);
+  }
+
+  /* ---------------- seasons: one line, every episode ---------------- */
+
+  async function patchSeason(key, patch) {
+    const data = await api(`/api/playlist/groups/${encodeURIComponent(key)}`, { method: 'PATCH', body: patch, silent: true });
+    notePersisted(data);
+    state.playlist.items = data.items || state.playlist.items;
+    renderTab();
+    renderAddPicker();
+    return data;
+  }
+
+  async function assignSeasonTemplate(key, templateId, outputType = '') {
+    const data = notePersisted(await api(`/api/playlist/groups/${encodeURIComponent(key)}/template`, {
+      method: 'POST', body: { templateId, ...(outputType ? { outputType } : {}) }, silent: true,
+    }));
+    await refresh();
+    const label = templateId ? (templates().find((tpl) => tpl.id === templateId)?.name || templateId) : 'guided profile builder';
+    toast(`FFmpeg template → ${label} for ${data.streamIds?.length || 0} episode(s)`, 'ok', 4000);
+    for (const warning of data?.warnings || []) toast(warning, 'warn', 14000);
+  }
+
+  async function removeSeason(line) {
+    if (!window.confirm(`Remove “${line.show} · Season ${line.season}” (${line.items.length} episode(s)) from the playlist?\n\nThe streams themselves stay in the library and can be added again.`)) return;
+    notePersisted(await api(`/api/playlist/groups/${encodeURIComponent(line.key)}`, { method: 'DELETE' }));
+    await refresh();
+    toast('Season removed from the playlist', 'info', 4000);
+  }
+
+  async function deleteSeason(line) {
+    if (!window.confirm(`Delete “${line.show} · Season ${line.season}” completely?\n\nThis removes the ${line.items.length} episode stream(s) (and their tokens) as well as the playlist entries.`)) return;
+    await api(`/api/playlist/groups/${encodeURIComponent(line.key)}/streams`, { method: 'DELETE' });
+    await refresh();
+    toast('Season deleted', 'info', 4000);
+  }
+
+  function toggleSeason(key) {
+    const set = expanded();
+    if (set.has(key)) set.delete(key); else set.add(key);
+    renderTab();
   }
 
   /* ---------------- rendering: the Playlist tab ---------------- */
@@ -596,7 +661,7 @@ const VMPlaylist = (() => {
     return `<span title="${escapeHtml(title)}">${tag(`${watch.seen ? '✓ seen' : 'played'} ${watch.percent}%`, watch.seen ? 'ok' : 'info')}</span>`;
   }
 
-  function rowMarkup(item, index) {
+  function rowMarkup(item, index, { nested = false } = {}) {
     const meta = [
       item.year ? String(item.year) : '',
       fmtResolution(item),
@@ -616,9 +681,14 @@ const VMPlaylist = (() => {
       || readinessOf(item.streamId)?.state === 'failed';
     const checking = isChecking(item.streamId);
     const preparing = isPreparing(item.streamId);
-    return `<article class="pl-row${item.enabled ? '' : ' off'}${broken ? ' bad' : ''}" data-pl-row="${escapeHtml(item.streamId)}" data-pl-index="${index}">
-      <div class="pl-handle" title="drag to change the order" aria-hidden="true">⠿</div>
-      <div class="pl-order">${index + 1}</div>
+    // An episode inside a season line: no own order (the season has one, and
+    // episodes are by number) and not a drag target.
+    const order = nested
+      ? `<div class="pl-order" title="episode ${escapeHtml(String(item.episode || '?'))}">E${escapeHtml(String(item.episode || '?'))}</div>`
+      : `<div class="pl-handle" title="drag to change the order" aria-hidden="true">⠿</div>
+      <div class="pl-order">${index + 1}</div>`;
+    return `<article class="pl-row${nested ? ' pl-episode' : ''}${item.enabled ? '' : ' off'}${broken ? ' bad' : ''}" data-pl-row="${escapeHtml(item.streamId)}" ${nested ? 'data-pl-nested="1"' : `data-pl-index="${index}"`}>
+      ${order}
       <label class="pl-switch" title="include this item in every output">
         <input type="checkbox" data-pl-enabled="${escapeHtml(item.streamId)}" ${item.enabled ? 'checked' : ''} aria-label="enable ${escapeHtml(item.title || '')}">
         <span></span>
@@ -636,12 +706,81 @@ const VMPlaylist = (() => {
         <button class="btn sm" data-pl-play="${escapeHtml(item.streamId)}" title="start the preview web player">▶ preview</button>
         <button class="btn sm ghost" data-pl-meta="${escapeHtml(item.streamId)}" title="show all metadata">ⓘ meta</button>
         <button class="btn sm ghost" data-pl-sub="${escapeHtml(item.streamId)}" title="assign a subtitle file">▤ subtitle</button>
-        <button class="btn sm ghost" data-pl-up="${index}" ${index === 0 ? 'disabled' : ''} title="move up">▲</button>
-        <button class="btn sm ghost" data-pl-down="${index}" ${index === items().length - 1 ? 'disabled' : ''} title="move down">▼</button>
+        ${nested ? '' : `<button class="btn sm ghost" data-pl-up="${index}" ${index === 0 ? 'disabled' : ''} title="move up">▲</button>
+        <button class="btn sm ghost" data-pl-down="${index}" ${index === lines().length - 1 ? 'disabled' : ''} title="move down">▼</button>`}
         <button class="btn sm ghost" data-pl-remove="${escapeHtml(item.streamId)}" title="remove from the playlist (keeps the stream)">⊖</button>
         <button class="btn sm ghost" data-pl-delete="${escapeHtml(item.streamId)}" title="delete the stream itself">✕</button>
       </div>
     </article>`;
+  }
+
+  /**
+   * One line for a season: show · Season N, how many episodes, one switch
+   * (all episodes on/off), one template select (every episode), remove /
+   * delete the whole season, and a ▸ that opens the episode rows under it.
+   */
+  function seasonMarkup(line, index) {
+    const list = line.items;
+    const enabledCount = list.filter((item) => item.enabled).length;
+    const allOn = enabledCount === list.length;
+    const open = expanded().has(line.key);
+    const first = list[0] || {};
+    const numbers = list.map((item) => Number(item.episode) || 0).filter(Boolean);
+    const range = numbers.length ? `E${String(Math.min(...numbers)).padStart(2, '0')}–E${String(Math.max(...numbers)).padStart(2, '0')}` : '';
+    const resolutions = [...new Set(list.map((item) => fmtResolution(item)).filter(Boolean))];
+    const meta = [
+      `${list.length} episode${list.length === 1 ? '' : 's'}${range ? ` (${range})` : ''}`,
+      allOn ? 'all enabled' : `${enabledCount} of ${list.length} enabled`,
+      resolutions.join(' / '),
+      first.sourceId || '',
+    ].filter(Boolean).join(' · ');
+    const templateIds = [...new Set(list.map((item) => item.templateId || ''))];
+    const current = templateIds.length === 1 ? templateIds[0] : '';
+    const mixed = templateIds.length > 1;
+    const options = [
+      `<option value=""${current || mixed ? '' : ' selected'}>${mixed ? '(mixed — pick one for all)' : '(default / guided)'}</option>`,
+      ...templates().map((tpl) => `<option value="${escapeHtml(tpl.id)}"${tpl.id === current ? ' selected' : ''}>${escapeHtml(tpl.name)}${tpl.enabled === false ? ' (disabled)' : ''}${tpl.isDefault ? ' ★' : ''}</option>`),
+    ];
+    const withSubtitle = list.filter((item) => item.subtitlePath).length;
+    const subtitle = withSubtitle ? tag(`subtitle on ${withSubtitle}/${list.length}`, withSubtitle === list.length ? 'ok' : '') : tag('no subtitle');
+    const bad = list.filter((item) => ['dead', 'expired'].includes(healthOf(item.streamId)?.state) || readinessOf(item.streamId)?.state === 'failed').length;
+    const seen = list.filter((item) => item.watch?.seen).length;
+    const tags = [
+      mixed ? tag('mixed templates', 'warn') : (current ? tag(templates().find((tpl) => tpl.id === current)?.name || current, 'alt') : ''),
+      subtitle,
+      seen ? tag(`${seen}/${list.length} seen`, 'ok') : '',
+      bad ? tag(`${bad} broken`, 'bad') : '',
+    ].join('');
+    const label = `${escapeHtml(line.show)}${line.year ? ` <span class="mut">(${line.year})</span>` : ''} <span class="mut">·</span> Season ${line.season}`;
+    const ids = list.map((item) => item.streamId).join(',');
+    return `<article class="pl-row pl-season${allOn ? '' : (enabledCount ? ' partial' : ' off')}${bad ? ' bad' : ''}" data-pl-row="${escapeHtml(line.id)}" data-pl-index="${index}" data-pl-season="${escapeHtml(line.key)}">
+      <div class="pl-handle" title="drag to change the order (the whole season moves)" aria-hidden="true">⠿</div>
+      <div class="pl-order">${index + 1}</div>
+      <label class="pl-switch" title="include every episode of this season in every output">
+        <input type="checkbox" data-pl-season-enabled="${escapeHtml(line.key)}" ${allOn ? 'checked' : ''} ${!allOn && enabledCount ? 'data-indeterminate="1"' : ''} aria-label="enable ${escapeHtml(line.show)} season ${line.season}">
+        <span></span>
+      </label>
+      ${thumbMarkup(first)}
+      <div class="pl-main">
+        <div class="pl-title"><button class="pl-expand" data-pl-expand="${escapeHtml(line.key)}" title="${open ? 'hide' : 'show'} the episodes" aria-expanded="${open}">${open ? '▾' : '▸'}</button> ${label}</div>
+        <div class="meta">${escapeHtml(meta)}</div>
+        <div class="pl-tags">${tags}</div>
+      </div>
+      <div class="pl-template">
+        <label>FFmpeg template (all episodes)</label>
+        <select data-pl-season-template="${escapeHtml(line.key)}" aria-label="FFmpeg template for ${escapeHtml(line.show)} season ${line.season}">${options.join('')}</select>
+        <div class="meta"></div>
+      </div>
+      <div class="pl-actions">
+        <button class="btn sm ghost" data-pl-season-prepare="${escapeHtml(ids)}" title="prepare every episode now">🔥</button>
+        <button class="btn sm ghost" data-pl-season-check="${escapeHtml(ids)}" title="check whether every episode still works">⚡</button>
+        <button class="btn sm" data-pl-expand="${escapeHtml(line.key)}" title="${open ? 'hide' : 'show'} the episodes">${open ? '▾ episodes' : '▸ episodes'}</button>
+        <button class="btn sm ghost" data-pl-up="${index}" ${index === 0 ? 'disabled' : ''} title="move up">▲</button>
+        <button class="btn sm ghost" data-pl-down="${index}" ${index === lines().length - 1 ? 'disabled' : ''} title="move down">▼</button>
+        <button class="btn sm ghost" data-pl-season-remove="${escapeHtml(line.key)}" title="remove the whole season from the playlist (keeps the streams)">⊖</button>
+        <button class="btn sm ghost" data-pl-season-delete="${escapeHtml(line.key)}" title="delete the season's streams themselves">✕</button>
+      </div>
+    </article>${open ? `<div class="pl-episodes" data-pl-episodes="${escapeHtml(line.key)}">${list.map((item) => rowMarkup(item, index, { nested: true })).join('')}</div>` : ''}`;
   }
 
   function renderTab() {
@@ -651,9 +790,11 @@ const VMPlaylist = (() => {
     const list = items();
     const summary = state.playlist.summary || {};
     const summaryEl = $('#list-summary');
+    const shown = lines();
     if (summaryEl) {
       const twice = list.filter((item) => (item.duplicateOf || []).length).length;
-      summaryEl.textContent = `${summary.enabled ?? 0} of ${summary.total ?? list.length} enabled · ${summary.withTemplate ?? 0} with template · ${summary.withSubtitle ?? 0} with subtitle${twice ? ` · ${twice} items are copies of another title` : ''}`;
+      const seasons = shown.filter((line) => line.kind === 'season').length;
+      summaryEl.textContent = `${summary.enabled ?? 0} of ${summary.total ?? list.length} enabled${seasons ? ` · ${seasons} season${seasons === 1 ? '' : 's'} (${list.filter((item) => item.group).length} episodes)` : ''} · ${summary.withTemplate ?? 0} with template · ${summary.withSubtitle ?? 0} with subtitle${twice ? ` · ${twice} items are copies of another title` : ''}`;
     }
     const hint = $('#list-hint');
     if (hint) {
@@ -674,7 +815,8 @@ const VMPlaylist = (() => {
       host.innerHTML = '<div class="card"><div class="meta">The playlist is empty. Search a title on the Search tab and pick a format, or use “add a stream” above.</div></div>';
       return;
     }
-    host.innerHTML = list.map((item, index) => rowMarkup(item, index)).join('');
+    host.innerHTML = shown.map((line, index) => (line.kind === 'season' ? seasonMarkup(line, index) : rowMarkup(line.item, index))).join('');
+    $$('[data-indeterminate]', host).forEach((input) => { input.indeterminate = true; });
     attachRowListeners(host);
   }
 
@@ -695,10 +837,24 @@ const VMPlaylist = (() => {
     $$('[data-pl-up]', host).forEach((button) => button.addEventListener('click', () => move(Number(button.dataset.plUp), -1)));
     $$('[data-pl-down]', host).forEach((button) => button.addEventListener('click', () => move(Number(button.dataset.plDown), 1)));
 
+    // Season lines: one control, every episode.
+    $$('[data-pl-season-enabled]', host).forEach((input) => input.addEventListener('change', () => {
+      patchSeason(input.dataset.plSeasonEnabled, { enabled: input.checked }).catch(() => { input.checked = !input.checked; });
+    }));
+    $$('[data-pl-season-template]', host).forEach((select) => select.addEventListener('change', () => {
+      assignSeasonTemplate(select.dataset.plSeasonTemplate, select.value);
+    }));
+    $$('[data-pl-expand]', host).forEach((button) => button.addEventListener('click', () => toggleSeason(button.dataset.plExpand)));
+    $$('[data-pl-season-check]', host).forEach((button) => button.addEventListener('click', () => checkStreams(button.dataset.plSeasonCheck.split(',').filter(Boolean))));
+    $$('[data-pl-season-prepare]', host).forEach((button) => button.addEventListener('click', () => prepareStreams(button.dataset.plSeasonPrepare.split(',').filter(Boolean))));
+    const seasonLine = (key) => lines().find((line) => line.kind === 'season' && line.key === key);
+    $$('[data-pl-season-remove]', host).forEach((button) => button.addEventListener('click', () => { const line = seasonLine(button.dataset.plSeasonRemove); if (line) removeSeason(line); }));
+    $$('[data-pl-season-delete]', host).forEach((button) => button.addEventListener('click', () => { const line = seasonLine(button.dataset.plSeasonDelete); if (line) deleteSeason(line); }));
+
     // Drag & drop ordering: press anywhere on the row (the ⠿ handle is the
     // obvious place) and drag up/down; the row under the pointer marks where it
     // will land. Mouse, pen and finger all work because this is a pointer drag.
-    $$('[data-pl-row]', host).forEach((row) => {
+    $$('[data-pl-row]:not([data-pl-nested])', host).forEach((row) => {
       row.addEventListener('pointerdown', (event) => onRowPointerDown(row, event));
     });
   }
@@ -726,7 +882,7 @@ const VMPlaylist = (() => {
   function markDropTarget(clientX, clientY) {
     const state = dragState;
     if (!state) return;
-    let over = document.elementFromPoint(clientX, clientY)?.closest?.('[data-pl-row]') || null;
+    let over = document.elementFromPoint(clientX, clientY)?.closest?.('[data-pl-row]:not([data-pl-nested])') || null;
     if (over === state.row) over = null;
     $$('.pl-row', state.host).forEach((node) => node.classList.remove('drop-before', 'drop-after'));
     state.target = over?.dataset?.plRow || null;
@@ -755,19 +911,22 @@ const VMPlaylist = (() => {
     $$('.pl-row', host).forEach((node) => node.classList.remove('drop-before', 'drop-after'));
     try { row.releasePointerCapture(event.pointerId); } catch { /* fine */ }
     if (!target || target === streamId) return;
-    const order = items().map((item) => item.streamId).filter((id) => id !== streamId);
-    const index = order.indexOf(target);
-    if (index < 0) return;
-    order.splice(after ? index + 1 : index, 0, streamId);
-    reorder(order).catch(() => {});
+    // Lines move, not streams: a season line carries all its episodes.
+    const all = lines();
+    const dragged = all.find((line) => line.id === streamId);
+    const rest = all.filter((line) => line.id !== streamId);
+    const index = rest.findIndex((line) => line.id === target);
+    if (!dragged || index < 0) return;
+    rest.splice(after ? index + 1 : index, 0, dragged);
+    reorder(rest.flatMap(lineIds)).catch(() => {});
   }
 
   function move(index, delta) {
-    const order = items().map((item) => item.streamId);
+    const order = lines();
     const target = index + delta;
     if (index < 0 || target < 0 || target >= order.length) return;
     [order[index], order[target]] = [order[target], order[index]];
-    reorder(order).catch(() => {});
+    reorder(order.flatMap(lineIds)).catch(() => {});
   }
 
   /** The "add a stream that is not in the playlist" picker. */
@@ -1357,7 +1516,7 @@ const VMPlaylist = (() => {
   return {
     load, refresh, wire, renderTab, renderAddPicker, addToPlaylist, patchItem, assignTemplate,
     removeItem, removeStream, reorder, setAllEnabled, openMetadata, openPlayer, openSubtitlePicker,
-    items, enabledItems, itemFor, templates, urls, templateLabel, thumbMarkup,
+    patchSeason, assignSeasonTemplate, lines, items, enabledItems, itemFor, templates, urls, templateLabel, thumbMarkup,
     checkStreams, healthOf, renderRowHealth, renderCheckNote,
     prepareStreams, readinessOf, isPreparing, syncReadiness, renderPrepareNote,
   };

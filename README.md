@@ -151,18 +151,28 @@ permissions, Container Manager project import, firewall, where the data lives).
   (S1E1 for a series), and plays it in the preview web player — without adding
   anything to the playlist. The backing stream is ephemeral: deleted when the
   player closes, swept after 60 minutes if the browser is closed mid-preview.
-* **Series get a season/episode picker.** Below the selected title, one card per
-  season offers every episode as a checkbox (with per-season and
-  all-seasons toggles); the season list comes from MovieBox when the title has
-  it, else from TMDB (needs the key below), else from manual season/episode
-  numbers. Formats resolve **on demand per episode** — expanding an episode
-  group fetches it, “load selected” fetches the ticked ones — and a
-  **quality-coverage matrix** combines everything loaded into one row per
-  quality (episodes covered, providers, bulk “add all in 1080p”). Movies keep
-  the flat format list. The Mobile tab shows the same season cards, matrix and
-  episode groups for a series (with its provider-scope chips). Played episodes
-  are added as `Title S01E02` items with their season/episode stored on the
-  stream (bouquet separators included).
+* **Series are picked per season.** Below the selected title, one card per
+  season: its checkbox selects the *whole* season (there is no per-episode
+  pick — a season in the playlist means all of its episodes), **+ add season**
+  resolves every episode and adds the best playable format of each, and the
+  episode pills only show status (loaded, seen, ✓ in the playlist). The season
+  list comes from MovieBox when the title has it, else from TMDB (needs the
+  key below), else from manual season/episode numbers. Formats resolve **on
+  demand per episode** — expanding an episode group fetches it, “load
+  selected” fetches the ticked seasons — and a **quality-coverage matrix**
+  combines everything loaded into one row per quality (episodes covered,
+  providers, bulk “add all in 1080p”). Movies keep the flat format list. The
+  Mobile tab shows the same season cards, matrix and episode groups for a
+  series (with its provider-scope chips). Episodes are stored as `Title
+  S01E02` streams with their season/episode on the stream; **on the Playlist
+  tab a season is one line** (`Show (year) · Season 1`, *8 episodes (E01–E08)*)
+  with one switch, one FFmpeg template and one remove/delete for every
+  episode, and a ▸ that opens the episode rows underneath. The server keeps a
+  season's episodes together and in episode order whatever the order they were
+  added in; drag or ▲▼ moves the season as a block. `PATCH|DELETE
+  /api/playlist/groups/:key`, `POST /api/playlist/groups/:key/template` and
+  `DELETE /api/playlist/groups/:key/streams` apply to every episode at once
+  (`key` is the `group.key` the items carry, e.g. `season:the wire|2002|s1`).
 * **Discover titles** opens a Trending now / Top 10 / For you popup on Search
   and Mobile. Picking a title runs the normal source search. The first two lists
   use TMDB; For you uses every playlist-add event as its recommendation signal,
@@ -540,8 +550,15 @@ warning when it cannot, so "the box shows nothing" is answerable from the Logs
 page instead of from guesswork.
 
 ### Enigma2 bouquet
-* Generates `userbouquet.<name>.tv` with `#SERVICE <type>:…` entries,
-  `#DESCRIPTION` lines, and per-season separators for series.
+* Generates `userbouquet.<name>.tv` with `#SERVICE <type>:…` entries and
+  `#DESCRIPTION` lines. Movies are one service each, in playlist order. A
+  series is written as the **show → season → episodes** structure
+  [stalker-proxy-manager](https://github.com/birdy1974/stalker-proxy-manager)
+  uses: a marker (`1:64:…`) with the show's name, a marker `Show - Season N`
+  per season, then the episodes as `Show S01E02` in episode order — on the
+  box a show is one block with its seasons as headings, wherever its
+  episodes sit in the playlist. Markers get no EPG entry; the EPG mapping
+  follows the written order.
 * **Push automatically on playlist changes** (Settings → Enigma2,
   `ENIGMA2_AUTO_PUSH=true`, off by default): every change to the playlist —
   a title added or removed, the order changed, an item enabled or disabled,

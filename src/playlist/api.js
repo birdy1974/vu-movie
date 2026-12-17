@@ -128,6 +128,9 @@ function publicItem(entry, baseUrl) {
     title: stream.title,
     year: stream.year,
     kind: stream.kind,
+    // The season this episode belongs to (null for a movie): the Playlist tab
+    // shows one line per season, the bouquet one show/season block.
+    group: entry.group || null,
     sourceId: stream.source_id,
     poster: stream.poster ? publicPosterUrl(stream.poster, stream.payload?.meta?.posterReferer || '') : '',
     description: stream.description,
@@ -183,6 +186,7 @@ router.get('/', wrap(async (req, res) => {
       withSubtitle: items.filter((item) => item.subtitlePath).length,
     },
     items,
+    groups: await playlist.seasonGroups(),
     // Streams that exist but are not in the playlist — the "add to playlist"
     // picker on the Playlist tab offers them, so nothing gets lost.
     available: streams
@@ -604,6 +608,55 @@ router.delete('/items/:id', wrap(async (req, res) => {
   log.info('playlist', `item ${req.params.id} removed from the playlist`);
   const baseUrl = baseUrlFrom(req);
   res.json({ ok: true, removed: result.removed, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), ...storageMeta() });
+}));
+
+/* ---------------- season groups ----------------
+ *
+ * A season of a series is one line on the Playlist tab; these routes apply a
+ * change to every episode of it in one save. `key` is the group key the
+ * items carry (`season:<show>|<year>|s<N>`, URL-encoded).
+ */
+router.patch('/groups/:key', wrap(async (req, res) => {
+  const streamIds = await playlist.seasonGroupStreamIds(req.params.key);
+  const patch = req.body || {};
+  log.info('playlist', `season ${req.params.key}: ${Object.keys(patch).join(', ')} changed for ${streamIds.length} episode(s)`);
+  await playlist.updateItems(streamIds, patch);
+  const baseUrl = baseUrlFrom(req);
+  res.json({ ok: true, streamIds, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), groups: await playlist.seasonGroups(), ...storageMeta() });
+}));
+
+router.post('/groups/:key/template', wrap(async (req, res) => {
+  const streamIds = await playlist.seasonGroupStreamIds(req.params.key);
+  const outputType = req.body?.outputType || '';
+  const warnings = new Set();
+  let last = null;
+  for (const streamId of streamIds) {
+    last = await playlist.assignTemplate(streamId, req.body?.templateId, { outputType });
+    for (const warning of enigma2SlotWarnings(last, outputType)) warnings.add(warning);
+  }
+  const baseUrl = baseUrlFrom(req);
+  res.json({ ok: true, streamIds, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), ...storageMeta(), warnings: [...warnings] });
+}));
+
+router.delete('/groups/:key', wrap(async (req, res) => {
+  const streamIds = await playlist.seasonGroupStreamIds(req.params.key);
+  const result = await playlist.removeItems(streamIds);
+  log.info('playlist', `season ${req.params.key} removed from the playlist`, { episodes: result.removed });
+  const baseUrl = baseUrlFrom(req);
+  res.json({ ok: true, removed: result.removed, streamIds, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), groups: await playlist.seasonGroups(), ...storageMeta() });
+}));
+
+/** Delete the episodes' streams themselves (the playlist drops them on the sync that follows). */
+router.delete('/groups/:key/streams', wrap(async (req, res) => {
+  const streamIds = await playlist.seasonGroupStreamIds(req.params.key);
+  for (const streamId of streamIds) {
+    relay.stopSession(streamId, 'stream deleted');
+    await store.removeStream(streamId);
+  }
+  await playlist.sync();
+  log.info('playlist', `season ${req.params.key}: ${streamIds.length} stream(s) deleted`);
+  const baseUrl = baseUrlFrom(req);
+  res.json({ ok: true, deleted: streamIds.length, streamIds, items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)), groups: await playlist.seasonGroups(), ...storageMeta() });
 }));
 
 /**
