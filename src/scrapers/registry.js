@@ -1200,6 +1200,40 @@ export function rankCandidates(list) {
   });
 }
 
+/** The resolution a title is picked in when nothing else is asked for: Full HD. */
+export const PREFERRED_HEIGHT = 1080;
+
+/** A candidate's height from its fields, probe or quality label (0 when unknown). */
+export function candidateHeight(candidate) {
+  return Number(candidate?.height) || Number(candidate?.probe?.video?.height) || heightFromQuality(candidate?.quality) || 0;
+}
+
+/**
+ * The candidate to take when the user does not choose one (an automatic
+ * repair, a quick preview): **Full HD first, not higher** — the exact
+ * `preferHeight` (1080 unless the stream already had another resolution to
+ * keep), else the closest resolution *below* it, and a higher one only when
+ * nothing at or under it exists. Among equals the higher bitrate wins; an
+ * unknown resolution comes after anything that can be judged. Pass only the
+ * candidates that may be used (playable ones, usually).
+ */
+export function preferredCandidate(list = [], { preferHeight = PREFERRED_HEIGHT } = {}) {
+  const target = Number(preferHeight) > 0 ? Number(preferHeight) : PREFERRED_HEIGHT;
+  const rank = (candidate) => {
+    const height = candidateHeight(candidate);
+    if (!height) return [3, 0];
+    if (height === target) return [0, 0];
+    if (height < target) return [1, target - height];
+    return [2, height - target];
+  };
+  const bitrate = (candidate) => Number(candidate?.probe?.video?.bitrate) || Number(candidate?.bandwidth) || 0;
+  return [...(list || [])].filter(Boolean).sort((a, b) => {
+    const [ta, da] = rank(a);
+    const [tb, db] = rank(b);
+    return ta - tb || da - db || bitrate(b) - bitrate(a);
+  })[0] || null;
+}
+
 export function heightFromQuality(q) {
   const m = /(\d{3,4})/.exec(String(q || ''));
   return m ? Number(m[1]) : null;
@@ -1254,4 +1288,4 @@ function pickPath(obj, dotted) {
 /* test-only exports (also useful for diagnostics in /api/health) */
 export { candidateKey, dedupeCandidates, quickConnectProbe };
 
-export default { loadSources, listSources, getSource, searchAll, searchSource, resolveTarget, probeCandidates, rankCandidates };
+export default { loadSources, listSources, getSource, searchAll, searchSource, resolveTarget, probeCandidates, rankCandidates, preferredCandidate };

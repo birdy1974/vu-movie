@@ -169,7 +169,8 @@ permissions, Container Manager project import, firewall, where the data lives).
   episode group still fetches that one at once, and “load selected” waits
   for everything ticked — and a **quality-coverage matrix**
   combines everything loaded into one row per quality (episodes covered,
-  providers, bulk “add all in 1080p”). Movies keep the flat format list. The
+  providers, bulk “add all in 1080p” — an episode is listed in every row it
+  has a format for). Movies keep the flat format list. The
   Mobile tab shows the same season cards, matrix and episode groups for a
   series (with its provider-scope chips). Episodes are stored as `Title
   S01E02` streams with their season/episode on the stream; **on the Playlist
@@ -699,6 +700,13 @@ for removed titles expire normally; the helper does not clear the global EPG.
 ### Operations
 * **Jobs** for every long action, with progress, logs and a cancel button
   (cancelling kills the underlying Chromium/ffmpeg process).
+* **Full HD first, never “the highest there is”.** Wherever vu-movie picks a
+  format *for* you — the automatic repair of a dead stream, keep-warm, the ▶
+  preview on a search result, “+ add season” — it takes **1080p**, else the
+  closest resolution below it, a higher one (4K) only when nothing at or
+  under 1080p exists; a repair keeps the resolution the item already had
+  when the provider still offers it. Picking a format by hand (the per-format
+  buttons, “+ add all 3840×2160”) always does exactly what it says.
 * **Playlist availability and recovery:** the Playlist tab's **Check streams**
   action probes each upstream with ffprobe and reports **working**, **not
   working**, **token expired**, **unverified** or **skipped**. Broken/expired

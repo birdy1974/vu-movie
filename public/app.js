@@ -1208,8 +1208,8 @@ function resultGroupMarkup(group) {
 /* ---------------- search-result preview (ephemeral stream + web player) ----------------
  *
  * The ▶ preview button on a result card resolves the title's providers in a
- * race, takes the best playable format of the first provider that answers
- * with one, and plays it in the preview web player — without touching the
+ * race, takes the preferred playable format (Full HD first, see
+ * seriesPreferredCandidate) of the first provider that answers with one, and plays it in the preview web player — without touching the
  * playlist. The backing stream is ephemeral (never listed, no subtitle or
  * bouquet chores) and is deleted when the player modal closes.
  */
@@ -1243,7 +1243,6 @@ async function previewGroup(group, button = null) {
     const controller = new AbortController();
     let winner = null;
     const errors = [];
-    const heightOf = (candidate) => seriesQualityHeight(seriesQualityKey(candidate));
     await Promise.all(group.entries.map(async (entry) => {
       if (controller.signal.aborted || winner) return;
       try {
@@ -1261,11 +1260,11 @@ async function previewGroup(group, button = null) {
           },
         });
         if (controller.signal.aborted || winner) return;
-        const playable = expandCandidateQualities(data.candidates || [])
-          .filter((candidate) => candidate.ok !== false)
-          .sort((a, b) => heightOf(b) - heightOf(a));
-        if (playable.length && !winner) {
-          winner = { ...playable[0], sourceId: playable[0].sourceId || entry.sourceId, _entry: entry };
+        // Full HD first (seriesPreferredCandidate), not the highest there is.
+        const playable = expandCandidateQualities(data.candidates || []).filter((candidate) => candidate.ok !== false);
+        const pick = seriesPreferredCandidate(playable);
+        if (pick && !winner) {
+          winner = { ...pick, sourceId: pick.sourceId || entry.sourceId, _entry: entry };
           controller.abort();
         } else if (data.error) {
           errors.push(`${sourceName(entry.sourceId)}: ${data.error}`);
@@ -2103,6 +2102,9 @@ function seriesQualityKey(candidate) {
 function seriesMatrixRows(loaded = seriesLoadedEpisodes()) {
   const rows = new Map();
   for (const entry of loaded) {
+    // An episode counts once per *quality row* (it has formats in several),
+    // not once overall — else only the first row seen (4K) listed it and
+    // "+ add all 1080p" had 0 episodes.
     const seen = new Set();
     for (const candidate of entry.candidates || []) {
       const quality = seriesQualityKey(candidate);
@@ -2122,7 +2124,7 @@ function seriesMatrixRows(loaded = seriesLoadedEpisodes()) {
       row.providers.add(String(candidate?.sourceId || candidate?._entry?.sourceId || 'unknown'));
       row.total += 1;
       if (candidate?.ok !== false) row.playable += 1;
-      const key = seriesKey(entry.season, entry.episode);
+      const key = `${quality}|${seriesKey(entry.season, entry.episode)}`;
       if (!seen.has(key)) {
         seen.add(key);
         row.episodes.push({ season: entry.season, episode: entry.episode, name: entry.name });
