@@ -38,8 +38,13 @@ test('buildBouquet writes NAME, entries, descriptions and season separators', ()
   assert.equal(bouquet.entries, 3);
   assert.equal(bouquet.fileName, 'userbouquet.vu-movie.tv');
   assert.ok(bouquet.text.startsWith('#NAME vu-movie (TV)'));
-  assert.ok(bouquet.text.includes('#NAME ── Shōgun · Season 1 ──'));
-  assert.equal((bouquet.text.match(/#DESCRIPTION/g) || []).length, 3);
+  // Series as show → season → episodes, with real Enigma2 markers (1:64), the
+  // structure stalker-proxy-manager writes.
+  assert.ok(bouquet.text.includes('#SERVICE 1:64:0:0:0:0:0:0:0:0::Shōgun\n#DESCRIPTION Shōgun\n'));
+  assert.ok(bouquet.text.includes('#SERVICE 1:64:0:0:0:0:0:0:0:0::Shōgun - Season 1\n#DESCRIPTION Shōgun - Season 1\n'));
+  assert.equal(bouquet.markers, 2);
+  assert.equal((bouquet.text.match(/#DESCRIPTION/g) || []).length, 5, '3 services + 2 markers');
+  assert.ok(!bouquet.text.includes('#NAME ──'), 'no second #NAME lines');
   assert.ok(bouquet.bouquetsLine.includes('userbouquet.vu-movie.tv'));
 });
 
@@ -376,4 +381,31 @@ test('FTP disabled reports the real upload requirement instead of probing unsupp
   assert.match(result.error, /Enable FTP/);
   assert.match(result.error, /OpenWebif can reload/);
   assert.equal(calls, 0, 'the obsolete /web/upload and /file?action=upload requests are not made');
+});
+
+test('bouquet: a show is one block (seasons in playlist order, episodes by number) wherever its episodes sit; movies keep their place', () => {
+  const bouquet = buildBouquet({
+    name: 'vu-movie', serviceType: 5002,
+    entries: [
+      { title: 'Dune', year: 2024, url: 'http://nas/s/a.ts' },
+      { title: 'The Wire S01E02', series: 'The Wire', kind: 'series', season: 1, episode: 2, url: 'http://nas/s/w12.ts' },
+      { title: 'Heat', year: 1995, url: 'http://nas/s/h.ts' },
+      { title: 'The Wire S01E01', series: 'The Wire', kind: 'series', season: 1, episode: 1, url: 'http://nas/s/w11.ts', subtitle: 'nld' },
+      { title: 'The Wire S02E01', series: 'The Wire', kind: 'series', season: 2, episode: 1, url: 'http://nas/s/w21.ts' },
+      { title: 'Lost S01E01', series: 'Lost', kind: 'series', season: 1, episode: 1, url: 'http://nas/s/l11.ts' },
+    ],
+  });
+  const names = bouquet.text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
+  assert.deepEqual(names, [
+    'Dune (2024)',
+    'The Wire', 'The Wire - Season 1', 'The Wire S01E01 [nld]', 'The Wire S01E02', 'The Wire - Season 2', 'The Wire S02E01',
+    'Heat (1995)',
+    'Lost', 'Lost - Season 1', 'Lost S01E01',
+  ]);
+  assert.equal(bouquet.entries, 6);
+  assert.equal(bouquet.markers, 5);
+  assert.deepEqual(bouquet.services.map((item) => item.entry.title), ['Dune', 'The Wire S01E01', 'The Wire S01E02', 'The Wire S02E01', 'Heat', 'Lost S01E01'], 'the written order, for the EPG');
+  assert.ok(bouquet.services.every((item) => !item.ref.startsWith('1:64:')));
+  // An episode's #DESCRIPTION is its code, like the box shows it.
+  assert.ok(bouquet.text.includes('#DESCRIPTION The Wire S02E01\n'));
 });

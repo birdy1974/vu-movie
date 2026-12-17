@@ -65,47 +65,106 @@ function hashCode(text) {
   return hash || 1;
 }
 
+/** A non-playable separator line: how a flat bouquet gets series/season headings. */
+export const MARKER_REF = '1:64:0:0:0:0:0:0:0:0';
+
+export function markerLines(label) {
+  const clean = String(label || '').replace(/:/g, '-').replace(/\s+/g, ' ').trim().slice(0, 60) || '—';
+  return [`#SERVICE ${MARKER_REF}::${clean}`, `#DESCRIPTION ${clean}`];
+}
+
+/** "S01E02" for the episode labels in the bouquet. */
+export function episodeCode(season, episode) {
+  const s = `S${String(Number(season) || 0).padStart(2, '0')}`;
+  return Number(episode) > 0 ? `${s}E${String(Number(episode)).padStart(2, '0')}` : s;
+}
+
 /**
  * Build the bouquet file content.
  * @param {object} o
  * @param {string} o.name      bouquet name ("vu-movie")
  * @param {number} o.serviceType  4097 | 5001 | 5002 | 1 — picks the box's player
- * @param {object[]} o.entries [{ title, url, description, poster, subtitle, season }]
+ * @param {object[]} o.entries [{ title, url, description, poster, subtitle, series, season, episode }]
+ *
+ * Movies are one `#SERVICE` + `#DESCRIPTION` each, in playlist order. A
+ * series is written as the show → season → episode structure stalker-proxy-
+ * manager uses: a **marker** with the show's name, a marker `Show - Season N`
+ * per season, then the episodes as `Show S01E02`. All seasons of one show are
+ * kept together where the show first appears in the playlist (seasons in
+ * playlist order, episodes by number), so the box shows one block per series
+ * whatever the order the items were added in.
  *
  * The result carries `serviceType` and `player` next to the text, so the
  * preview and the push log can say *which player on the box* these entries
  * open — that is the half of the story the container warning on the relay
  * needs to be readable ("Matroska + GStreamer" is a black screen, "Matroska +
- * exteplayer3" is the combination that shows a soft subtitle track).
+ * exteplayer3" is the combination that shows a soft subtitle track). It also
+ * carries `services`: the playable entries in the order they were written,
+ * which the EPG mapping needs because that order is not the input order.
  */
 export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = [] }) {
   const service = describeEnigma2ServiceType(normaliseEnigma2ServiceType(serviceType, 4097));
   const lines = [`#NAME ${name} (TV)`];
   const used = new Set();
+  const services = [];
   let count = 0;
-  let lastSeason = null;
+  let markers = 0;
 
-  for (const entry of entries) {
-    if (!entry?.url) continue;
-    // Season separators make a series usable on the box.
-    if (entry.season && entry.season !== lastSeason) {
-      lastSeason = entry.season;
-      lines.push(`#NAME ── ${entry.series || entry.title} · Season ${entry.season} ──`);
-    }
-    const label = entry.label || `${entry.title}${entry.year ? ` (${entry.year})` : ''}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
+  const write = (entry, label) => {
     let ref = serviceRef({ url: entry.url, name: label, type: service.type });
     // Duplicate service references are dropped by Enigma2 → disambiguate.
     if (used.has(ref)) ref = `${ref}${count}`;
     used.add(ref);
     lines.push(ref);
     lines.push(`#DESCRIPTION ${entry.description || label}`);
+    services.push({ ref: ref.slice('#SERVICE '.length), entry });
     count += 1;
+  };
+  const marker = (label) => { lines.push(...markerLines(label)); markers += 1; };
+
+  // Playlist order, with every episode of a show folded into the show's first
+  // position: [movie, movie, { series, seasons: Map(season → [episodes]) }, …]
+  const sequence = [];
+  const shows = new Map();
+  for (const entry of entries) {
+    if (!entry?.url) continue;
+    const season = Number(entry.season) || 0;
+    if (!(entry.series || entry.kind === 'series') || !season) { sequence.push(entry); continue; }
+    const show = String(entry.series || entry.title || '').trim() || 'Series';
+    const key = show.toLowerCase();
+    if (!shows.has(key)) {
+      const block = { show, seasons: new Map() };
+      shows.set(key, block);
+      sequence.push(block);
+    }
+    const block = shows.get(key);
+    if (!block.seasons.has(season)) block.seasons.set(season, []);
+    block.seasons.get(season).push(entry);
+  }
+
+  for (const step of sequence) {
+    if (!step.seasons) {
+      const label = step.label || `${step.title}${step.year ? ` (${step.year})` : ''}${step.subtitle ? ` [${step.subtitle}]` : ''}`;
+      write(step, label);
+      continue;
+    }
+    marker(step.show);
+    for (const [season, episodes] of step.seasons) {
+      marker(`${step.show} - Season ${season}`);
+      const ordered = [...episodes].sort((a, b) => (Number(a.episode) || 0) - (Number(b.episode) || 0));
+      for (const entry of ordered) {
+        const label = entry.label || `${step.show} ${episodeCode(season, entry.episode)}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
+        write({ ...entry, description: label }, label);
+      }
+    }
   }
 
   return {
     name,
     text: `${lines.join('\n')}\n`,
     entries: count,
+    markers,
+    services,
     fileName: `userbouquet.${name.replace(/[^A-Za-z0-9._-]/g, '')}.tv`,
     bouquetsLine: `#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.${name.replace(/[^A-Za-z0-9._-]/g, '')}.tv" ORDER BY bouquet`,
     serviceType: service.type,

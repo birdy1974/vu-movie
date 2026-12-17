@@ -240,8 +240,89 @@ function removalEventFor(item, { stream = null, additions = [], reason = 'remove
   });
 }
 
+/**
+ * What the receiver sees of the playlist: the enabled items, their order and
+ * the per-item choices that change a bouquet entry (template → container,
+ * subtitle). Two lists with the same signature produce the same bouquet, so
+ * a save that only touches `addedAt` or a disabled item's language is not a
+ * change worth a push.
+ */
+export function bouquetSignature(items = []) {
+  return JSON.stringify([
+    name(),
+    items.filter((item) => item.enabled !== false)
+      .map((item) => [item.streamId, item.templateId || '', item.subtitleMode || '', item.subtitleLanguage || '']),
+  ]);
+}
+
+/* ------------------------------------------------------------------ *
+ * season groups
+ *
+ * A series stream is one episode. On the Playlist tab and in the Enigma2
+ * bouquet a *season* is the unit: all episodes of "The Wire · Season 1" are
+ * one line item (and one show/season block on the box). The group is derived
+ * from the streams — show title (the episode code stripped) + year + season —
+ * nothing extra is stored; saveItemsNow() keeps a season's episodes together
+ * and in episode order so every output sees the structure.
+ * ------------------------------------------------------------------ */
+
+/** The show a series stream belongs to: the stream's own `series`, else the title without its SxxExx. */
+export function showOf(stream = {}) {
+  return text(stream.series || stream.upstream?.series).trim() || history.showTitle(stream.title);
+}
+
+/** `{ key, show, season }` for a series stream with a season number, null for anything else. */
+export function seasonGroupOf(stream = {}) {
+  if (!stream || history.kindOf(stream.kind) !== 'series') return null;
+  const ep = history.episodeOf({ ...stream, season: stream.season ?? stream.upstream?.season, episode: stream.episode ?? stream.upstream?.episode });
+  const season = ep?.season || Number(stream.season ?? stream.upstream?.season) || 0;
+  if (!season) return null;
+  const show = showOf(stream);
+  const year = Number(stream.year) || '';
+  return { key: `season:${history.titleKey({ title: show, kind: 'series' })}|${year}|s${season}`, show, season, episode: ep?.episode || null };
+}
+
+/**
+ * The playlist order with every season's episodes contiguous — at the place
+ * the season first appears — and sorted by episode number. Pure.
+ * @param {object[]} items   playlist items
+ * @param {Map} streamsById  stream records (an item without one keeps its place)
+ */
+export function groupSeasons(items = [], streamsById = new Map()) {
+  const out = [];
+  const groups = new Map();
+  for (const item of items) {
+    const stream = streamsById.get(item.streamId);
+    const group = stream ? seasonGroupOf(stream) : null;
+    if (!group) { out.push(item); continue; }
+    if (!groups.has(group.key)) {
+      const bucket = { key: group.key, members: [] };
+      groups.set(group.key, bucket);
+      out.push(bucket);
+    }
+    groups.get(group.key).members.push({ item, episode: group.episode || 0 });
+  }
+  const flat = [];
+  for (const step of out) {
+    if (!step.members) { flat.push(step); continue; }
+    step.members.sort((a, b) => a.episode - b.episode || String(a.item.addedAt).localeCompare(String(b.item.addedAt)));
+    for (const member of step.members) flat.push(member.item);
+  }
+  return flat;
+}
+
+/**
+ * Tell the listeners (the automatic bouquet push) that the playlist as the
+ * outputs see it has changed. `history.events` 'changed' carries the reason
+ * and a count; it is emitted after the change is persisted.
+ */
+export function notifyChanged(reason = 'changed', extra = {}) {
+  try { history.events.emit('changed', { reason, at: new Date().toISOString(), ...extra }); } catch { /* a listener's problem */ }
+}
+
 async function saveItemsNow(items = [], { streamsById = null, removalReason = 'removed' } = {}) {
   const previous = rawItems();
+  const signatureBefore = bouquetSignature(previous);
   const next = [];
   const seen = new Set();
   for (const raw of items) {
@@ -251,6 +332,13 @@ async function saveItemsNow(items = [], { streamsById = null, removalReason = 'r
     next.push(item);
     if (next.length >= MAX_ITEMS) break;
   }
+
+  // A season is one line item: its episodes stay together, in episode order.
+  const allStreams = streamsById instanceof Map && streamsById.size >= next.length
+    ? streamsById
+    : new Map((await store.listStreams()).map((stream) => [String(stream.id), stream]));
+  const grouped = groupSeasons(next, allStreams);
+  next.splice(0, next.length, ...grouped);
 
   const previousIds = new Set(previous.map((item) => item.streamId));
   const nextIds = new Set(next.map((item) => item.streamId));
@@ -301,6 +389,12 @@ async function saveItemsNow(items = [], { streamsById = null, removalReason = 'r
   if (additions.length) {
     await repo.recordPlaylistAdditions(additions);
     try { history.events.emit('added', { additions }); } catch { /* a listener's problem */ }
+  }
+  if (bouquetSignature(next) !== signatureBefore) {
+    const reason = additions.length && removals.length ? 'changed'
+      : additions.length ? 'added' : removals.length ? (removals.every((event) => event.reason === 'stream-deleted') ? 'stream-deleted' : removalReason)
+        : previous.length === next.length && previous.every((item, i) => item.streamId === next[i]?.streamId) ? 'updated' : 'reordered';
+    notifyChanged(reason, { count: next.length, added: additions.length, removed: removals.length });
   }
   return next;
 }
@@ -499,8 +593,67 @@ export async function entries({ baseUrl = '' } = {}) {
   for (const entry of resolved) {
     entry.duplicateOf = groupIds[entry.titleGroup].filter((id) => id !== entry.streamId);
     delete entry.titleGroup;
+    entry.group = seasonGroupOf(entry.stream);
   }
   return resolved;
+}
+
+/**
+ * The season groups of the playlist, in playlist order:
+ * `[{ key, show, season, year, streamIds, episodes, enabled }]`.
+ */
+export async function seasonGroups() {
+  const list = await entries();
+  const groups = new Map();
+  for (const entry of list) {
+    if (!entry.group) continue;
+    if (!groups.has(entry.group.key)) {
+      groups.set(entry.group.key, { key: entry.group.key, show: entry.group.show, season: entry.group.season, year: entry.stream.year || null, streamIds: [], episodes: 0, enabled: 0 });
+    }
+    const group = groups.get(entry.group.key);
+    group.streamIds.push(entry.streamId);
+    group.episodes += 1;
+    if (entry.enabled) group.enabled += 1;
+  }
+  return [...groups.values()];
+}
+
+/** The stream ids of one season group (404 when the playlist has no such group). */
+export async function seasonGroupStreamIds(key) {
+  const group = (await seasonGroups()).find((candidate) => candidate.key === String(key));
+  if (!group) throw Object.assign(new Error(`"${key}" is not a season in the playlist`), { status: 404 });
+  return group.streamIds;
+}
+
+/**
+ * One patch for several items in one save (the Playlist tab's season rows:
+ * enable/disable, template, subtitle language for every episode at once).
+ * `subtitleMode` goes through updateItem per stream — it changes the stream
+ * profile, not only the item.
+ */
+export async function updateItems(streamIds = [], patch = {}) {
+  const ids = new Set((Array.isArray(streamIds) ? streamIds : []).map((id) => text(id).trim()).filter(Boolean));
+  const items = await sync();
+  const next = items.map((item) => (!ids.has(item.streamId) ? item : {
+    ...item,
+    enabled: patch.enabled === undefined ? item.enabled : patch.enabled !== false,
+    templateId: patch.templateId === undefined ? item.templateId : text(patch.templateId).trim(),
+    subtitleLanguage: patch.subtitleLanguage === undefined ? item.subtitleLanguage : text(patch.subtitleLanguage).trim().toLowerCase(),
+  }));
+  await saveItems(next);
+  if (patch.subtitleMode !== undefined) {
+    for (const id of ids) await updateItem(id, { subtitleMode: patch.subtitleMode });
+  }
+  return (await sync()).filter((item) => ids.has(item.streamId));
+}
+
+/** Remove several items in one save (a whole season). */
+export async function removeItems(streamIds = [], { reason = 'removed' } = {}) {
+  const ids = new Set((Array.isArray(streamIds) ? streamIds : []).map((id) => text(id).trim()).filter(Boolean));
+  const items = await sync();
+  const next = items.filter((item) => !ids.has(item.streamId));
+  await saveItems(next, { removalReason: reason });
+  return { removed: items.length - next.length, items: next };
 }
 
 /** The streams the outputs are built from: enabled, in playlist order. */
@@ -933,6 +1086,13 @@ export async function playlistText(baseUrl, { name: playlistName = null, hls = f
   return { text: exporter.buildM3U(items, { name: playlistName || name() }), count: items.length };
 }
 
+/** `{ kind, series, season, episode }` of a bouquet entry — the show/season/episode structure the box shows. */
+export function bouquetSeriesFields(stream) {
+  const group = seasonGroupOf(stream);
+  if (!group) return { kind: stream.kind || 'movie', series: null, season: null, episode: null };
+  return { kind: 'series', series: group.show, season: group.season, episode: group.episode };
+}
+
 /** The Enigma2 bouquet for the enabled items, in playlist order. */
 export async function bouquet(baseUrl, { serviceType = null } = {}) {
   const streams = await enabledStreams();
@@ -942,8 +1102,7 @@ export async function bouquet(baseUrl, { serviceType = null } = {}) {
     url: store.urlsFor(stream, baseUrl).forBox,
     description: `${stream.title}${stream.year ? ` (${stream.year})` : ''}`,
     subtitle: stream.profile?.subtitlePath ? (stream.profile.subtitleLanguage || '').slice(0, 3) : null,
-    season: stream.upstream?.season || null,
-    series: stream.title,
+    ...bouquetSeriesFields(stream),
   }));
   const type = serviceType || getConfig().enigma2.serviceType || 4097;
   const built = enigma2.buildBouquet({ name: name(), serviceType: type, entries });

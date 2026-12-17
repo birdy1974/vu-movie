@@ -41,6 +41,8 @@ import * as metadata from '../metadata/index.js';
 import { ensureStreamPlot, rememberEnrichedPlot } from '../metadata/plots.js';
 import * as discovery from '../metadata/discovery.js';
 import * as playlist from '../playlist/index.js';
+import * as autopush from '../playlist/autopush.js';
+import * as autoremove from '../playlist/autoremove.js';
 import { partitionKnown } from '../playlist/history.js';
 import * as watcharr from '../integrations/watcharr.js';
 import { reconfigurePlaylistMaintenance, kickPlaylistPrewarm } from '../playlist/maintenance.js';
@@ -49,6 +51,13 @@ import { getReadiness } from '../streams/readiness.js';
 
 const router = express.Router();
 const startedAt = Date.now();
+
+// The automatic bouquet push runs without a request; it builds the receiver's
+// links from the URL the browser last used (when no Base URL is configured).
+router.use((req, res, next) => {
+  if (req.get('host')) autopush.rememberBaseUrl(`${req.headers['x-forwarded-proto'] || req.protocol || 'http'}://${req.get('host')}`);
+  next();
+});
 
 /* ---------- small helpers ---------- */
 
@@ -322,11 +331,20 @@ router.put('/config', wrap(async (req, res) => {
     log.warn('api', 'config update rejected', { problems: problems.join(' ') });
     return res.status(400).json({ ok: false, error: `Settings not saved. ${problems.join(' ')}` });
   }
+  const before = { enigma2: { ...getConfig().enigma2 }, playlistName: getConfig().playlist?.name };
   saveConfig(patch);
   if (patch.app?.logLevel) setLogLevel(patch.app.logLevel);
   if (patch.enigma2) enigma2.resetStatusCache();
-  if (patch.playlist) reconfigurePlaylistMaintenance();
+  if (patch.playlist) { reconfigurePlaylistMaintenance(); autoremove.start(); }
   if (patch.watcharr) watcharr.reconfigure();
+  // Auto push just switched on, or something that changes the bouquet itself
+  // (player, bouquet or playlist name): the receiver gets the current list.
+  if (autopush.start()) {
+    const after = getConfig().enigma2;
+    const bouquetChanged = before.enigma2.serviceType !== after.serviceType || before.enigma2.bouquetName !== after.bouquetName
+      || (patch.playlist?.name !== undefined && before.playlistName !== getConfig().playlist?.name);
+    if (!before.enigma2.autoPush || bouquetChanged) autopush.schedule(!before.enigma2.autoPush ? 'auto-push-enabled' : 'settings');
+  }
   res.json({ ok: true, config: publicConfig(), changed: Object.keys(patch) });
 }));
 
@@ -913,7 +931,8 @@ router.post('/streams', wrap(async (req, res) => {
  * The chores the settings promise for every new stream, without ever failing
  * the request that created it: the subtitle search requested in
  * requirements.md (`subtitles.autoSearch`, default on) and the automatic
- * bouquet re-push (`enigma2.autoPush`, default off).
+ * bouquet re-push (`enigma2.autoPush`, default off — debounced and shared
+ * with every other playlist change in playlist/autopush.js).
  *
  * Both ran nowhere before — autoFetch() existed but was called by nothing, so
  * the toggles were decoration and a resolved title never got a subtitle unless
@@ -933,13 +952,11 @@ function afterStreamCreated(stream, baseUrl, { skipSubtitleSearch = false } = {}
   })().catch((err) => {
     logError('subtitles', 'automatic subtitle search failed', err, { stream: stream.id, title: stream.title });
   });
+  // A new stream joins the playlist on its next sync; with Auto push on, the
+  // receiver gets the updated bouquet a few seconds later (playlist/autopush.js).
   if (cfgObject.enigma2.autoPush) {
-    (async () => {
-      const entries = bouquetEntries(await store.listStreams(), baseUrl);
-      const result = await enigma2.pushBouquet(entries, { name: cfgObject.enigma2.bouquetName });
-      if (result.ok) log.info('enigma2', `bouquet auto-pushed after "${stream.title}"`, { entries: entries.length, via: result.transport?.via });
-      else log.warn('enigma2', 'automatic bouquet push failed — check the receiver settings', { error: result.error });
-    })().catch((err) => logError('enigma2', 'automatic bouquet push failed', err, { stream: stream.id }));
+    autopush.rememberBaseUrl(baseUrl);
+    playlist.sync().then(() => autopush.schedule('stream-added')).catch((err) => logError('enigma2', 'automatic bouquet push could not be scheduled', err, { stream: stream.id }));
   }
 }
 
@@ -1022,6 +1039,9 @@ router.delete('/streams/:id', wrap(async (req, res) => {
   relay.stopSession(req.params.id, 'stream deleted');
   await store.removeStream(req.params.id);
   res.json({ ok: true });
+  // The playlist drops the item on its next sync — do it now so the automatic
+  // bouquet push (when on) sends the list without it.
+  playlist.sync().catch((err) => logError('playlist', 'playlist sync after stream deletion failed', err, { stream: req.params.id }));
 }));
 
 /**

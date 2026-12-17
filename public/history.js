@@ -16,7 +16,7 @@ const VMHistory = (() => {
   let filter = '';
   let loading = null;
 
-  const reasonText = { removed: 'removed by you', 'stream-deleted': 'stream deleted', expired: 'expired', watched: 'finished (Watcharr)' };
+  const reasonText = { removed: 'removed by you', 'stream-deleted': 'stream deleted', expired: 'expired', watched: 'watched' };
   const day = (iso) => (iso ? String(iso).slice(0, 10) : '');
   const minutes = (sec) => Math.round((Number(sec) || 0) / 60);
 

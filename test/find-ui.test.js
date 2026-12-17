@@ -623,3 +623,17 @@ test('picking a title clears a provider filter that would hide it', () => {
   assert.equal(app.run('visibleGroups().length'), 1);
   assert.match(app.el('#results').innerHTML, /Dune: Part Two/);
 });
+
+test('a series episode is added in Full HD first: 1080p, else the highest below it, a higher one only as a last resort', () => {
+  const app = loadApp();
+  const pick = (list) => app.run(`seriesPreferredCandidate(${JSON.stringify(list)})?.quality ?? null`);
+  assert.equal(pick([{ quality: '4K' }, { quality: '1080p' }, { quality: '720p' }]), '1080p', 'never 4K when 1080p exists');
+  assert.equal(pick([{ quality: '2160p' }, { quality: '720p' }, { quality: '480p' }]), '720p', 'no 1080p → the highest below it, not 4K');
+  assert.equal(pick([{ quality: '480p' }, { quality: '720p' }]), '720p');
+  assert.equal(pick([{ quality: '2160p' }, { quality: '1440p' }]), '1440p', 'only higher ones → the one closest to 1080p');
+  assert.equal(pick([{ quality: '1080p', ok: false }, { quality: '720p', ok: true }]), '720p', 'a playable lower format beats an unplayable 1080p');
+  assert.equal(pick([{ quality: '1080p', ok: false }]), '1080p', 'an unplayable one is still the last resort');
+  assert.equal(pick([{ quality: 'auto' }, { quality: '720p' }]), '720p', 'unknown resolution ranks after a known one');
+  assert.equal(pick([{ quality: '1080p', height: 1080 }, { quality: 'FHD', height: 1080 }]), '1080p');
+  assert.equal(pick([]), null);
+});

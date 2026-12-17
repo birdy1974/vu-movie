@@ -447,8 +447,14 @@ export const DEFAULTS = {
     /** FTP file transport for bouquet/subtitle uploads; OpenWebif only reloads/queries. */
     ftpEnabled: String(process.env.ENIGMA2_FTP || 'true').toLowerCase() === 'true',
     ftpPort: Number(process.env.ENIGMA2_FTP_PORT || 21),
-    /** Re-push the bouquet automatically after every scrape. */
+    /**
+     * Push the bouquet automatically after every playlist change (an item
+     * added, removed, re-ordered, enabled/disabled, another template or
+     * subtitle, a stream deleted). A burst of edits is collected for
+     * `autoPushDelaySec` seconds and pushed once (playlist/autopush.js).
+     */
     autoPush: String(process.env.ENIGMA2_AUTO_PUSH || 'false').toLowerCase() === 'true',
+    autoPushDelaySec: Number(process.env.ENIGMA2_AUTO_PUSH_DELAY_SEC || 5),
   },
   /**
    * The Playlist tab's ordered list of streams.
@@ -479,6 +485,14 @@ export const DEFAULTS = {
     playHistory: [],
     /** A title counts as seen once its play head reached this share of the length. */
     watchedPercent: 75,
+    /**
+     * A seen title (play head ≥ watchedPercent) leaves the playlist by itself
+     * once it stopped playing (playlist/autoremove.js); the stream stays in
+     * the library and the title in the removal history as "watched".
+     */
+    autoRemoveWatched: String(process.env.PLAYLIST_AUTO_REMOVE_WATCHED || 'true').toLowerCase() !== 'false',
+    /** Grace period after the session ended before the item is removed (0–3600 s). */
+    autoRemoveWatchedDelaySec: 60,
     /** Periodically probe every playlist item and refresh broken upstreams. */
     autoCheckEnabled: String(process.env.PLAYLIST_AUTO_CHECK || 'true').toLowerCase() !== 'false',
     autoCheckIntervalMinutes: Number(process.env.PLAYLIST_CHECK_INTERVAL_MINUTES || 360),
@@ -662,6 +676,8 @@ function envOverrides() {
   if (process.env.PLAYLIST_AUTO_CHECK) set('playlist.autoCheckEnabled', String(process.env.PLAYLIST_AUTO_CHECK).toLowerCase() !== 'false');
   if (process.env.PLAYLIST_CHECK_INTERVAL_MINUTES && Number.isFinite(Number(process.env.PLAYLIST_CHECK_INTERVAL_MINUTES))) set('playlist.autoCheckIntervalMinutes', Number(process.env.PLAYLIST_CHECK_INTERVAL_MINUTES));
   if (process.env.PLAYLIST_AUTO_REPAIR) set('playlist.autoRepairEnabled', String(process.env.PLAYLIST_AUTO_REPAIR).toLowerCase() !== 'false');
+  if (process.env.PLAYLIST_AUTO_REMOVE_WATCHED) set('playlist.autoRemoveWatched', String(process.env.PLAYLIST_AUTO_REMOVE_WATCHED).toLowerCase() !== 'false');
+  if (process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC !== undefined && process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC.trim() !== '' && Number.isFinite(Number(process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC))) set('playlist.autoRemoveWatchedDelaySec', Number(process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC));
   if (process.env.PLAYLIST_PREWARM) set('playlist.prewarmEnabled', String(process.env.PLAYLIST_PREWARM).toLowerCase() !== 'false');
   if (process.env.PLAYLIST_PREWARM_TRUST_MINUTES !== undefined && process.env.PLAYLIST_PREWARM_TRUST_MINUTES.trim() !== '' && Number.isFinite(Number(process.env.PLAYLIST_PREWARM_TRUST_MINUTES))) set('playlist.prewarmTrustMinutes', Number(process.env.PLAYLIST_PREWARM_TRUST_MINUTES));
   // Environment wins over a value saved from Settings, like PORT. Blank and

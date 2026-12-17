@@ -132,3 +132,19 @@ test('configured TMDB lookup fills only a matching title and receives an abort s
   assert.equal(item.plot, 'correct plot');
   assert.ok(receivedSignal instanceof AbortSignal);
 });
+
+test('EPG follows the written order of a bouquet with series blocks and skips the markers', () => {
+  const mixed = [
+    { title: 'Dune', year: 2024, url: 'http://nas:8080/s/d/d.ts.enigma2', plot: 'Sand' },
+    { title: 'The Wire S01E02', series: 'The Wire', kind: 'series', season: 1, episode: 2, url: 'http://nas:8080/s/w/12.ts.enigma2', plot: 'Two' },
+    { title: 'Heat', year: 1995, url: 'http://nas:8080/s/h/h.ts.enigma2', plot: 'Coffee' },
+    { title: 'The Wire S01E01', series: 'The Wire', kind: 'series', season: 1, episode: 1, url: 'http://nas:8080/s/w/11.ts.enigma2', plot: 'One' },
+  ];
+  const built = buildBouquet({ name: 'vu-movie', serviceType: 5002, entries: mixed });
+  const items = epgItems(mixed, built);
+  assert.equal(items.length, 4, 'four services, no EPG for the two markers');
+  assert.deepEqual(items.map((item) => item.plot), ['Sand', 'One', 'Two', 'Coffee'], 'plots follow the bouquet order, not the input order');
+  const writtenRefs = built.text.split('\n').filter((line) => line.startsWith('#SERVICE ') && !line.includes(':64:')).map((line) => line.slice(9));
+  assert.deepEqual(items.map((item) => item.ref), writtenRefs);
+  assert.ok(items.every((item) => item.ref.includes('http%3a//nas')));
+});

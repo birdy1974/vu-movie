@@ -1870,28 +1870,37 @@ async function addQualityToPlaylist(quality) {
   renderSeriesCandidates();
 }
 
-/** Add the single best playable candidate of one episode. */
+/** Add one episode in its preferred format (1080p first, see seriesPreferredCandidate). */
 async function addEpisodeBestToPlaylist(season, episode, button = null) {
   const series = state.series;
   const group = series?.episodes.get(seriesKey(season, episode));
   if (!group?.candidates?.length) return;
-  const best = [...group.candidates]
-    .filter((c) => c.ok !== false)
-    .sort((a, b) => seriesQualityHeight(seriesQualityKey(b)) - seriesQualityHeight(seriesQualityKey(a)))[0]
-    || group.candidates[0];
+  const best = seriesPreferredCandidate(group.candidates);
   if (button) button.disabled = true;
   try {
-    await addCandidateToPlaylist(-1, { candidate: best, season, episode, button });
+    const stream = await addCandidateToPlaylist(-1, { candidate: best, season, episode, button });
+    if (stream) group.inPlaylist = true;
+    return stream;
   } finally {
     renderSeriesCandidates();
   }
 }
 
+function addSeasonBest(season) {
+  return addSeasonToPlaylist(state.series, season, {
+    renderPicker: renderSeriesPicker,
+    renderCandidates: renderSeriesCandidates,
+    loadSelected: loadSelectedEpisodes,
+    addBest: (s, e) => addEpisodeBestToPlaylist(s, e),
+  });
+}
+
 /* ---------------- series picker: seasons → episodes → formats ----------------
  *
  * Movies keep the flat format list. A series instead gets, just above the
- * Formats area, one card per season with episode checkboxes (plus "all"
- * toggles), and the Formats area becomes:
+ * Formats area, one card per season — the season is the unit that is picked
+ * (one checkbox selects all its episodes; "+ add season" resolves them and
+ * adds the best format of each) — and the Formats area becomes:
  *
  *   1. a quality-first matrix — one row per quality with episode coverage
  *      (the seasons × episodes × formats combination that keeps the list
@@ -1927,6 +1936,8 @@ function abortSeriesLoads() {
 function newSeriesState(selection) {
   return {
     key: selection.key,
+    title: selection.title || '',
+    year: selection.year || null,
     source: 'loading',
     seasons: [],
     subjectId: selection.movieboxSubjectId || null,
@@ -1960,6 +1971,35 @@ function seriesQualityHeight(quality) {
   const match = /(\d{3,4})\s*p?/.exec(text);
   const height = match ? Number(match[1]) : 0;
   return height > 200 && height < 5000 ? height : 0;
+}
+
+/** The resolution a series episode is added in when nothing else is asked for. */
+const SERIES_PREFERRED_HEIGHT = 1080;
+
+/**
+ * The format a series episode gets by default ("+ add best", "+ add season"):
+ * **Full HD (1080p) first** — not higher: a 4K episode is a lot of bytes and
+ * transcode for a box that shows it at 1080p anyway — then the highest
+ * resolution *below* 1080p when there is no 1080p, and a higher one only when
+ * nothing at or under 1080p exists. Playable candidates win over unprobed
+ * ones; an unplayable (ok === false) one is the last resort.
+ */
+function seriesPreferredCandidate(candidates = [], preferred = SERIES_PREFERRED_HEIGHT) {
+  const list = (candidates || []).filter(Boolean);
+  if (!list.length) return null;
+  const rank = (candidate) => {
+    const height = seriesQualityHeight(seriesQualityKey(candidate));
+    if (height === preferred) return [0, 0];
+    if (height && height < preferred) return [1, preferred - height];
+    if (height > preferred) return [2, height - preferred];
+    return [3, 0]; // unknown resolution: after anything we can judge
+  };
+  const pick = (pool) => [...pool].sort((a, b) => {
+    const [ta, da] = rank(a);
+    const [tb, db] = rank(b);
+    return ta - tb || da - db;
+  })[0] || null;
+  return pick(list.filter((c) => c.ok !== false)) || pick(list);
 }
 
 function seriesQualityKey(candidate) {
@@ -2185,25 +2225,82 @@ function renderSeriesPicker() {
  * are identical on both tabs on purpose: the listeners live on different
  * containers (#sel-seasons vs #mob-formats), so there is no cross-talk.
  */
+/** Which episodes of this show the playlist already has (by show title + season + episode). */
+function markEpisodesInPlaylist(series, groups) {
+  const show = String(series.title || '').trim().toLowerCase();
+  if (!show) return;
+  const have = new Set(VMPlaylist.items()
+    .filter((item) => item.group && String(item.group.show || '').trim().toLowerCase() === show)
+    .map((item) => `${item.group.season}:${item.group.episode}`));
+  for (const group of groups) {
+    if (have.has(`${group.season}:${group.episode}`)) group.inPlaylist = true;
+  }
+}
+
 function seasonCardMarkup(series, entry) {
   const groups = (entry.episodes || []).map((ep) => series.episodes.get(seriesKey(entry.season, ep.episode))).filter(Boolean);
+  markEpisodesInPlaylist(series, groups);
   const selected = groups.filter((group) => group.selected).length;
+  const loaded = groups.filter((group) => group.status === 'done' && (group.candidates || []).length).length;
+  const loading = groups.filter((group) => group.status === 'loading').length;
+  const inPlaylist = groups.filter((group) => group.inPlaylist).length;
   const collapsed = series.collapsed.has(entry.season);
-  return `<div class="season-card" data-season-card="${entry.season}">
+  const busy = series.addingSeason === entry.season;
+  // The season is the unit: one checkbox selects it whole (there is no
+  // per-episode pick — a season in the playlist means all of its episodes),
+  // the pills only show what happened to each episode.
+  const status = inPlaylist === groups.length && groups.length
+    ? tag('in playlist', 'ok')
+    : inPlaylist ? tag(`${inPlaylist}/${groups.length} in playlist`, 'warn') : '';
+  return `<div class="season-card${selected && selected === groups.length ? ' on' : ''}" data-season-card="${entry.season}">
     <div class="season-card-head">
-      <label class="season-check"><input type="checkbox" data-season-check="${entry.season}"${selected && selected === groups.length ? ' checked' : ''} aria-label="select all of season ${entry.season}"> <b>${escapeHtml(entry.name || `Season ${entry.season}`)}</b></label>
-      <span class="mut">${selected}/${groups.length}</span>
-      <button type="button" class="btn sm ghost" data-season-all="${entry.season}">all</button>
-      <button type="button" class="btn sm ghost" data-season-none="${entry.season}">none</button>
+      <label class="season-check"><input type="checkbox" data-season-check="${entry.season}"${selected && selected === groups.length ? ' checked' : ''} aria-label="select season ${entry.season}"> <b>${escapeHtml(entry.name || `Season ${entry.season}`)}</b></label>
+      <span class="mut">${groups.length} episode(s)${loaded ? ` · ${loaded} loaded` : ''}${loading ? ` · ${loading} loading` : ''}</span>
+      ${status}
+      <button type="button" class="btn sm pri" data-season-add="${entry.season}" ${busy || !groups.length ? 'disabled' : ''} title="put the whole season in the playlist: resolve every episode and add it in Full HD (1080p) — lower only when there is no 1080p">${busy ? '… adding' : '+ add season'}</button>
       <button type="button" class="foldbtn" data-season-toggle="${entry.season}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? 'show' : 'hide'} episodes">${collapsed ? '▸' : '▾'}</button>
     </div>
     <div class="episode-pills${collapsed ? ' hide' : ''}">
-      ${groups.map((group) => `<label class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' ? ' busy' : ''}${group.seen ? ' seen' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.seen ? ' — seen (Watcharr)' : ''}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}">
-        <input type="checkbox" data-ep-check="${group.season}:${group.episode}"${group.selected ? ' checked' : ''}>
-        <span>E${String(group.episode).padStart(2, '0')}</span>
-      </label>`).join('') || '<span class="meta">no episodes listed</span>'}
+      ${groups.map((group) => `<span class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' ? ' busy' : ''}${group.status === 'error' ? ' failed' : ''}${group.seen ? ' seen' : ''}${group.inPlaylist ? ' added' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.seen ? ' — seen (Watcharr)' : ''}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}${group.status === 'error' ? ' — no format found' : ''}${group.inPlaylist ? ' — in the playlist' : ''}">
+        <span>E${String(group.episode).padStart(2, '0')}</span>${group.inPlaylist ? '<span aria-hidden="true">✓</span>' : ''}
+      </span>`).join('') || '<span class="meta">no episodes listed</span>'}
     </div>
   </div>`;
+}
+
+/**
+ * Put a whole season in the playlist: select it, resolve every episode that
+ * is not loaded yet, add each in Full HD (1080p; lower only when there is
+ * no 1080p — seriesPreferredCandidate). Shared by the
+ * Search tab and the Mobile tab through the `fns` they pass in.
+ */
+async function addSeasonToPlaylist(series, season, fns) {
+  if (!series || series.addingSeason) return;
+  const number = Number(season);
+  const groups = [...series.episodes.values()].filter((group) => group.season === number);
+  if (!groups.length) return;
+  series.addingSeason = number;
+  for (const group of groups) group.selected = true;
+  fns.renderPicker();
+  fns.renderCandidates();
+  toast(`Season ${number}: resolving ${groups.length} episode(s)…`, 'info', 5000);
+  let added = 0;
+  let failed = 0;
+  try {
+    await fns.loadSelected({ announce: false });
+    for (const group of groups.sort((a, b) => a.episode - b.episode)) {
+      if (!(group.candidates || []).length) { failed += 1; continue; }
+      const stream = await fns.addBest(group.season, group.episode);
+      if (stream) { added += 1; group.inPlaylist = true; } else failed += 1;
+    }
+  } finally {
+    series.addingSeason = null;
+    fns.renderPicker();
+    fns.renderCandidates();
+  }
+  toast(added
+    ? `Season ${number}: ${added} episode(s) in the playlist${failed ? ` · ${failed} without a playable format` : ''}`
+    : `Season ${number}: no episode could be added`, added ? 'ok' : 'warn', 7000);
 }
 
 function updateSeriesSummary() {
@@ -2223,7 +2320,9 @@ function setSeasonSelection(season, selected) {
   const series = state.series;
   if (!series) return;
   for (const group of series.episodes.values()) {
-    if (group.season === Number(season)) group.selected = selected;
+    if (group.season !== Number(season)) continue;
+    group.selected = selected;
+    if (!selected && group.status === 'loading') { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
   }
   renderSeriesPicker();
   renderSeriesCandidates();
@@ -2379,7 +2478,7 @@ function renderSeriesCandidates() {
     return;
   }
   if (!selected.length) {
-    host.innerHTML = '<div class="meta">Tick episodes above — each one resolves on demand when expanded.</div>';
+    host.innerHTML = '<div class="meta">Tick a season above (or press “+ add season”) — its episodes resolve on demand when expanded.</div>';
     return;
   }
   const rows = seriesMatrixRows();
@@ -2434,7 +2533,7 @@ function seriesEpisodeGroupMarkup(group, providerCount = null) {
     body = `<div class="meta"><span class="spin"></span> resolving ${count} provider(s)…</div>`;
   } else if (group.status === 'done' && (group.candidates || []).length) {
     body = `<div class="ep-group-actions">
-        <button type="button" class="btn sm pri" data-series-add-best="${key}">+ add best (${escapeHtml(seriesQualityKey((group.candidates || []).find((c) => c.ok !== false) || group.candidates[0]))})</button>
+        <button type="button" class="btn sm pri" data-series-add-best="${key}" title="add this episode in Full HD when it has it, else the highest below 1080p">+ add ${escapeHtml(seriesQualityKey(seriesPreferredCandidate(group.candidates)))}</button>
         <button type="button" class="btn sm ghost" data-series-reload="${key}">↻ reload</button>
         ${group.error ? `<span class="mut">${escapeHtml(group.error)}</span>` : ''}
       </div>
@@ -3015,24 +3114,10 @@ function wireFind() {
       setSeasonSelection(seasonCheck.dataset.seasonCheck, seasonCheck.checked);
       return;
     }
-    const epCheck = event.target.closest('[data-ep-check]');
-    if (epCheck) {
-      const [season, episode] = String(epCheck.dataset.epCheck).split(':').map(Number);
-      const group = state.series?.episodes.get(seriesKey(season, episode));
-      if (group) {
-        group.selected = epCheck.checked;
-        if (!epCheck.checked && group.status === 'loading') group.controller?.abort();
-        if (!epCheck.checked) { group.status = 'idle'; group.candidates = []; group.error = null; }
-      }
-      renderSeriesPicker();
-      renderSeriesCandidates();
-    }
   });
   $('#sel-seasons')?.addEventListener('click', (event) => {
-    const all = event.target.closest('[data-season-all]');
-    if (all) { setSeasonSelection(all.dataset.seasonAll, true); return; }
-    const none = event.target.closest('[data-season-none]');
-    if (none) { setSeasonSelection(none.dataset.seasonNone, false); return; }
+    const add = event.target.closest('[data-season-add]');
+    if (add) { addSeasonBest(add.dataset.seasonAdd); return; }
     const toggle = event.target.closest('[data-season-toggle]');
     if (toggle) {
       const season = Number(toggle.dataset.seasonToggle);
@@ -3893,10 +3978,11 @@ const SETTINGS_SECTIONS = [
     ],
   },
   {
-    key: 'playlist', title: 'Playlist availability',
+    key: 'playlist', title: 'Playlist availability & watched items',
     fields: [
       ['autoCheckEnabled', 'bool'], ['autoCheckIntervalMinutes', 'number'], ['autoRepairEnabled', 'bool'],
       ['prewarmEnabled', 'bool'], ['prewarmTrustMinutes', 'number'],
+      ['autoRemoveWatched', 'bool'], ['autoRemoveWatchedDelaySec', 'number'], ['watchedPercent', 'number'],
     ],
   },
   {
@@ -3918,7 +4004,7 @@ const SETTINGS_SECTIONS = [
     fields: [
       ['host', 'text'], ['port', 'number'], ['username', 'text'], ['password', 'password'],
       ['bouquetName', 'text'], ['rootDir', 'text'], ['serviceType', 'select', ENIGMA2_SERVICE_TYPE_OPTIONS],
-      ['ftpEnabled', 'bool'], ['ftpPort', 'number'], ['autoPush', 'bool'],
+      ['ftpEnabled', 'bool'], ['ftpPort', 'number'], ['autoPush', 'bool'], ['autoPushDelaySec', 'number'],
     ],
   },
   {
@@ -3951,6 +4037,7 @@ const SETTINGS_NOTES = {
   playlist: 'Stream health checks, automatic recovery and keep-warm: enabled items are kept proved-playable in the background, so zapping to a film on the box starts it at once instead of checking (or repairing) its link while the box waits. A refreshed upstream keeps the same stream id/token and existing playlist URLs.',
   xtream: 'The account an Xtream Codes app (TiviMate, IPTV Smarters, …) logs in with. The server address and the ready-to-paste credentials are on the Stream tab; the playlist token stays part of that address.',
   watcharr: 'Two-way sync with a self-hosted Watcharr (watcharr.io). vu-movie → Watcharr: a title seen here (play head past the “seen” share) becomes FINISHED, a title added to the playlist becomes PLANNED. Watcharr → vu-movie: titles FINISHED or DROPPED there are hidden from Search and Discover and tagged “seen (Watcharr)”, a playlist item FINISHED there can be disabled or removed, and what is PLANNED there is one click away in Search. Titles are matched by TMDB id, so a TMDB key (Metadata) is needed for titles that came without one. Movies and whole series; episodes are not synced yet.',
+  enigma2: 'The receiver: where the bouquet goes (OpenWebif for the reload, FTP or a mounted /etc/enigma2 for the files), which player opens an entry, and whether the bouquet follows every playlist change by itself.',
   scraper: 'Headless-browser and ffprobe behaviour while resolving a stream.',
   storage: 'Folders inside the container, and how much disk the cache may use.',
   app: 'The web server itself — port, login and token lifetime. The login applies as soon as it is saved (the browser asks for it on the next request) and needs both fields: a username without a password, or a password without a username, leaves the UI open on the LAN. The port needs a container restart.',
@@ -4006,6 +4093,10 @@ const SETTINGS_LABELS = {
   'playlist.prewarmEnabled': ['Keep-warm (prepare before playback)', 'Continuously prove every enabled playlist item in the background — and repair it before you watch — so playback on the Enigma2 box or in VLC starts instantly instead of probing (or re-resolving for minutes) after you press play. The Playlist tab also has a manual “prepare for playback” button; that works either way.'],
   'playlist.prewarmTrustMinutes': ['Ready-trust window (min)', 'How long one successful check is trusted at playback without re-probing (2–240; default 30). Keep-warm re-proves shortly before the window — or a signed link’s own expiry — runs out. If a trusted link dies mid-window anyway, the failed session forgets the proof and the next play re-checks.'],
 
+  'playlist.autoRemoveWatched': ['Remove watched items', 'A movie or episode whose play head reached the watched share below leaves the Playlist by itself once it stopped playing (every output follows; the Enigma2 bouquet with Auto push). The stream stays in the library and the title is listed under Watched as “watched”. An episode is removed on its own; the rest of the season stays.'],
+  'playlist.autoRemoveWatchedDelaySec': ['Grace period (s)', 'Seconds to wait after the session ended before the item is removed, 0–3600 (default 60) — zapping away and straight back does not lose it.'],
+  'playlist.watchedPercent': ['Watched at (%)', 'A title counts as seen once its furthest play head reached this share of the length (default 75). Used for the Watched tab, the Watcharr “finished” push and the automatic removal.'],
+
   'playlist.xtreamUsername': ['Username', 'Account name for the Xtream catalogue, “vumovie” by default. Letters, digits and . _ - ~ ! $ * + , ; : @ are safe — the account is part of the playback URL.'],
   'playlist.xtreamPassword': ['Password', 'Password the Xtream app sends. Leave it empty to keep using the playlist token as the password. Shown masked; leave it untouched to keep the current one. Changing it invalidates the links already saved in your IPTV app.'],
 
@@ -4018,7 +4109,8 @@ const SETTINGS_LABELS = {
   'enigma2.serviceType': ['Service type', 'Which player on the box opens a bouquet entry: 4097 = Enigma2’s own servicemp3 (GStreamer), 5001 = ServiceApp gstplayer, 5002 = ServiceApp exteplayer3, 1 = DVB (tuner). This decides what the Enigma2 output may write — GStreamer shows a black screen on Matroska arriving through the bouquet’s .ts reference, while exteplayer3 (5002) demuxes Matroska itself and is the only player that shows a soft subtitle track. MPEG-TS plays on all of them. 5001/5002 need the ServiceApp plugin on the box; re-push the bouquet after changing this.'],
   'enigma2.ftpEnabled': ['FTP upload', 'Upload the bouquet and subtitles over FTP instead of HTTP.'],
   'enigma2.ftpPort': ['FTP port', '21 by default.'],
-  'enigma2.autoPush': ['Auto push', 'Push the bouquet after every playlist change.'],
+  'enigma2.autoPush': ['Push automatically on playlist changes', 'When the playlist changes — a title added or removed, the order changed, an item enabled or disabled, another template or subtitle, a stream deleted — the updated bouquet (and its EPG) is pushed to the box by itself, exactly like pressing “push bouquet” on the Playlist tab. Turning this on pushes the current list once. Needs FTP (or a mounted /etc/enigma2) like a manual push.'],
+  'enigma2.autoPushDelaySec': ['Auto push delay (s)', 'How long a burst of edits is collected before the one push that follows — re-ordering five items or ticking three boxes is one upload. 0 = push right away; 5 by default.'],
 
   'scraper.browserConcurrency': ['Browser concurrency', 'How many headless pages may resolve at the same time.'],
   'scraper.browserIdleSeconds': ['Browser idle (s)', 'Close the headless browser after this many idle seconds.'],
@@ -4058,6 +4150,88 @@ function xtreamAccountNote(playlistSection = {}) {
     ? 'password set (masked here — the Stream tab shows the full account)'
     : 'no password set, so the playlist token doubles as it';
   return `<div class="mut" style="margin-top:10px">Account in use: <b>${escapeHtml(username)}</b> — ${escapeHtml(passwordNote)}. The Stream tab lists the server address to paste into the IPTV app.</div>`;
+}
+
+/** Status line under the Enigma2 settings card: what the automatic push did last. */
+function enigma2AutoPushTools() {
+  return `<div class="row" style="margin-top:10px">
+      <button type="button" class="btn sm ghost" id="btn-autopush-now" title="push the playlist bouquet to the box now (same as the Playlist tab's button)">⇪ push bouquet now</button>
+    </div>
+    <div class="mut" id="autopush-status" role="status" aria-live="polite" style="margin-top:8px">…</div>`;
+}
+
+function autoPushStatusText(status) {
+  if (!status) return 'automatic push: status unavailable';
+  const when = (iso) => String(iso || '').slice(0, 16).replace('T', ' ');
+  const parts = [status.enabled
+    ? `automatic push on — a change is pushed ${status.delaySec ? `${status.delaySec} s after the last edit` : 'right away'}`
+    : 'automatic push off — the box only gets the bouquet when you press push'];
+  if (status.baseUrl) parts.push(`links point at ${status.baseUrl}`);
+  else parts.push('no base URL known yet — set Settings → Application → Base URL so background pushes can build the links');
+  if (status.running) parts.push('pushing now…');
+  else if (status.pending) parts.push(`push scheduled (${(status.pending.reasons || []).join(', ')})`);
+  const last = status.last;
+  if (last) {
+    parts.push(last.ok
+      ? `last push ${when(last.at)} (${last.reason}): ${last.entries} entr${last.entries === 1 ? 'y' : 'ies'}${last.via ? ` via ${last.via}` : ''}${last.epg?.state === 'error' ? ` — EPG: ${last.epg.message}` : ''}`
+      : `last push ${when(last.at)} (${last.reason}) failed: ${last.error}`);
+  } else if (status.enabled) parts.push('no automatic push yet this run');
+  if (status.counters && (status.counters.pushes || status.counters.failures)) parts.push(`${status.counters.pushes} pushed, ${status.counters.failures} failed since start`);
+  return parts.join(' · ');
+}
+
+async function renderAutoPushStatus() {
+  const out = $('#autopush-status');
+  if (!out) return;
+  try {
+    const data = await api('/api/playlist/autopush', { silent: true });
+    out.textContent = autoPushStatusText(data);
+  } catch (error) {
+    out.textContent = `automatic push: ${error.message}`;
+  }
+}
+
+/** Status line under the Playlist settings card: what the watched-removal did last. */
+function autoRemoveStatusText(status) {
+  if (!status) return 'watched removal: status unavailable';
+  const when = (iso) => String(iso || '').slice(0, 16).replace('T', ' ');
+  const parts = [status.enabled
+    ? `watched removal on — a title seen past ${status.watchedPercent}% leaves the playlist ${status.delaySec ? `${status.delaySec} s after` : 'as soon as'} it stopped playing`
+    : 'watched removal off — seen titles stay in the playlist (they are still tagged ✓ seen)'];
+  if (status.pending?.length) parts.push(`waiting: ${status.pending.map((entry) => entry.title || entry.streamId).join(', ')}`);
+  const last = status.last;
+  if (last) parts.push(last.ok ? `last removed ${when(last.at)}: ${last.title} (${last.percent}%)` : `last attempt ${when(last.at)} failed: ${last.error}`);
+  else if (status.enabled) parts.push('nothing removed yet this run');
+  if (status.counters?.removed) parts.push(`${status.counters.removed} removed since start`);
+  return parts.join(' · ');
+}
+
+async function renderAutoRemoveStatus() {
+  const out = $('#autoremove-status');
+  if (!out) return;
+  try {
+    out.textContent = autoRemoveStatusText(await api('/api/playlist/autoremove', { silent: true }));
+  } catch (error) {
+    out.textContent = `watched removal: ${error.message}`;
+  }
+}
+
+function wireAutoPushTools() {
+  $('#btn-autopush-now')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const out = $('#autopush-status');
+    if (out) out.innerHTML = '<span class="spin"></span> Pushing the bouquet…';
+    try {
+      const data = await api('/api/playlist/enigma2', { method: 'POST', body: { action: 'push' }, silent: true });
+      toast(`Bouquet pushed: ${data.bouquet?.count ?? data.bouquet?.entries ?? 0} entries${data.epg?.message ? ` — ${data.epg.message}` : ''}`, 'ok', 8000);
+    } catch (error) {
+      toast(`Bouquet push failed: ${error?.data?.error || error.message}`, 'err', 10000);
+    } finally {
+      button.disabled = false;
+      renderAutoPushStatus().catch(() => {});
+    }
+  });
 }
 
 /** Buttons + status line under the Watcharr settings card. */
@@ -4219,16 +4393,23 @@ async function loadSettings() {
           const inputType = type === 'password' ? 'password' : type === 'number' ? 'number' : 'text';
           const constraints = section.key !== 'playlist' ? ''
             : key === 'autoCheckIntervalMinutes' ? ' min="15" max="10080" step="15"'
-            : key === 'prewarmTrustMinutes' ? ' min="2" max="240" step="1"' : '';
+            : key === 'prewarmTrustMinutes' ? ' min="2" max="240" step="1"'
+            : key === 'autoRemoveWatchedDelaySec' ? ' min="0" max="3600" step="10"'
+            : key === 'watchedPercent' ? ' min="1" max="100" step="1"' : '';
           return `<div class="field" data-set-field="${id}"><label for="${id}">${escapeHtml(label)} ${tip(hint)}</label><input id="${id}" type="${inputType}"${constraints} value="${escapeHtml(value ?? '')}"></div>`;
         }).join('')}
         </div>
         ${section.key === 'xtream' ? xtreamAccountNote(source) : ''}
         ${section.key === 'watcharr' ? watcharrTools() : ''}
+        ${section.key === 'enigma2' ? enigma2AutoPushTools() : ''}
+        ${section.key === 'playlist' ? '<div class="mut" id="autoremove-status" role="status" aria-live="polite" style="margin-top:8px">…</div>' : ''}
       </div>`;
     }).join('');
     wireWatcharrTools();
     renderWatcharrStatus().catch(() => {});
+    wireAutoPushTools();
+    renderAutoPushStatus().catch(() => {});
+    renderAutoRemoveStatus().catch(() => {});
     const hint = $('#settings-hint');
     if (hint) hint.textContent = `${SETTINGS_SECTIONS.length} section(s) loaded from /api/config`;
   } catch (error) {
@@ -4283,6 +4464,8 @@ async function saveSettings() {
   if (saved?.config) state.config = saved.config;
   toast('Settings saved to /config/vumovie.json', 'ok');
   if (patch.watcharr) setTimeout(() => renderWatcharrStatus().catch(() => {}), 400);
+  if (patch.enigma2 || patch.playlist) setTimeout(() => renderAutoPushStatus().catch(() => {}), 400);
+  if (patch.playlist) setTimeout(() => renderAutoRemoveStatus().catch(() => {}), 400);
   if (loginTouched) {
     if (loginAfter && passwordAfter) toast(`Login “${loginAfter}” is active now — the browser asks for it on the next request`, 'warn', 10000);
     else if (loginAfter) toast(`No password set, so the login stays off — the UI is open on the LAN. Add a password to switch “${loginAfter}” on.`, 'warn', 10000);
@@ -4470,10 +4653,8 @@ async function initMobile() {
       mobLoadSeriesEpisode(season, episode, { force: true });
       return;
     }
-    const seasonAll = event.target.closest('[data-season-all]');
-    if (seasonAll) { mobSetSeasonSelection(seasonAll.dataset.seasonAll, true); return; }
-    const seasonNone = event.target.closest('[data-season-none]');
-    if (seasonNone) { mobSetSeasonSelection(seasonNone.dataset.seasonNone, false); return; }
+    const seasonAdd = event.target.closest('[data-season-add]');
+    if (seasonAdd) { mobAddSeasonBest(seasonAdd.dataset.seasonAdd); return; }
     const seasonToggle = event.target.closest('[data-season-toggle]');
     if (seasonToggle) {
       const season = Number(seasonToggle.dataset.seasonToggle);
@@ -4498,19 +4679,6 @@ async function initMobile() {
     const seasonCheck = event.target.closest('[data-season-check]');
     if (seasonCheck) {
       mobSetSeasonSelection(seasonCheck.dataset.seasonCheck, seasonCheck.checked);
-      return;
-    }
-    const epCheck = event.target.closest('[data-ep-check]');
-    if (epCheck) {
-      const [season, episode] = String(epCheck.dataset.epCheck).split(':').map(Number);
-      const group = series.episodes.get(seriesKey(season, episode));
-      if (group) {
-        group.selected = epCheck.checked;
-        if (!epCheck.checked && group.status === 'loading') group.controller?.abort();
-        if (!epCheck.checked) { group.status = 'idle'; group.candidates = []; group.error = null; }
-      }
-      mobRenderSeriesPicker();
-      mobRenderSeriesCandidates();
     }
   });
   // Expanding an episode group resolves it on demand (first open only).
@@ -4532,6 +4700,11 @@ async function initMobile() {
   });
   $('#btn-mob-refresh')?.addEventListener('click', () => VMPlaylist.refresh().then(refreshMobile));
   $('#mob-list')?.addEventListener('change', (event) => {
+    const seasonSelect = event.target.closest('[data-mob-season-tpl]');
+    if (seasonSelect) {
+      VMPlaylist.assignSeasonTemplate(seasonSelect.dataset.mobSeasonTpl, seasonSelect.value).then(() => refreshMobile());
+      return;
+    }
     const select = event.target.closest('[data-mtpl]');
     if (!select) return;
     VMPlaylist.assignTemplate(select.dataset.mtpl, select.value).then(() => refreshMobile());
@@ -4554,6 +4727,23 @@ async function initMobile() {
     const rem = event.target.closest('[data-mob-remove]');
     if (rem) {
       VMPlaylist.removeItem(rem.dataset.mobRemove).then(() => refreshMobile());
+      return;
+    }
+    const seasonToggle = event.target.closest('[data-mob-season-toggle]');
+    if (seasonToggle) {
+      VMPlaylist.patchSeason(seasonToggle.dataset.mobSeasonToggle, { enabled: seasonToggle.dataset.enabled === '1' }).then(() => refreshMobile());
+      return;
+    }
+    const seasonPrepare = event.target.closest('[data-mob-season-prepare]');
+    if (seasonPrepare) {
+      VMPlaylist.prepareStreams(seasonPrepare.dataset.mobSeasonPrepare.split(',').filter(Boolean)).then(() => setTimeout(refreshMobile, 1600));
+      return;
+    }
+    const seasonRemove = event.target.closest('[data-mob-season-remove]');
+    if (seasonRemove) {
+      const line = VMPlaylist.lines().find((candidate) => candidate.kind === 'season' && candidate.key === seasonRemove.dataset.mobSeasonRemove);
+      if (!line || !window.confirm(`Remove “${line.show} · Season ${line.season}” (${line.items.length} episode(s)) from the playlist?`)) return;
+      api(`/api/playlist/groups/${encodeURIComponent(line.key)}`, { method: 'DELETE' }).then(() => VMPlaylist.refresh()).then(() => refreshMobile());
       return;
     }
   });
@@ -4847,7 +5037,7 @@ function renderMobSeriesSkeleton(full, sourceId) {
   const providerCount = new Set((full.entries || []).map((entry) => entry.sourceId)).size;
   host.innerHTML = `
     <div class="mob-head"><b>${escapeHtml(titleText(full))}</b>
-      <span class="meta">${escapeHtml(full.kind)} · ${sourceId ? `formats from ${escapeHtml(sourceName(sourceId))} only` : `formats from all ${providerCount} provider(s)`} · tick episodes below, expand one to load it</span></div>
+      <span class="meta">${escapeHtml(full.kind)} · ${sourceId ? `formats from ${escapeHtml(sourceName(sourceId))} only` : `formats from all ${providerCount} provider(s)`} · tick a season below (or “+ add season”), expand an episode to load it</span></div>
     <div id="mob-enriched" class="meta" style="margin:6px 0">loading TMDB/IMDb…</div>
     ${providerCount > 1 ? `<div class="row mob-provider-label">${providerChipsMarkup(full, { activeSource: sourceId, attr: 'data-mscope-provider', all: true })}</div>` : ''}
     <div class="series-picker">
@@ -4874,7 +5064,7 @@ async function mobLoadSeriesSeasons() {
   const full = state.mobile.group;
   if (!full || full.kind !== 'series') return;
   const subjectEntry = (full.entries || []).find((entry) => entry.movieboxSubjectId);
-  const series = newSeriesState({ key: full.key, movieboxSubjectId: subjectEntry?.movieboxSubjectId || null });
+  const series = newSeriesState({ key: full.key, title: full.title, year: full.year, movieboxSubjectId: subjectEntry?.movieboxSubjectId || null });
   state.mobile.series = series;
   const seq = ++series.seq;
   mobRenderSeriesCandidates();
@@ -5009,7 +5199,9 @@ function mobSetSeasonSelection(season, selected) {
   const series = state.mobile.series;
   if (!series) return;
   for (const group of series.episodes.values()) {
-    if (group.season === Number(season)) group.selected = selected;
+    if (group.season !== Number(season)) continue;
+    group.selected = selected;
+    if (!selected && group.status === 'loading') { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
   }
   mobRenderSeriesPicker();
   mobRenderSeriesCandidates();
@@ -5154,7 +5346,7 @@ function mobRenderSeriesCandidates() {
     return;
   }
   if (!selected.length) {
-    host.innerHTML = '<div class="meta">Tick episodes above — each one resolves on demand when expanded.</div>';
+    host.innerHTML = '<div class="meta">Tick a season above (or press “+ add season”) — its episodes resolve on demand when expanded.</div>';
     return;
   }
   const rows = seriesMatrixRows(mobSeriesLoadedEpisodes());
@@ -5207,21 +5399,29 @@ async function mobAddSeriesCandidate(candidate, season, episode, button = null) 
   }
 }
 
-/** Add the single best playable candidate of one mobile episode. */
+/** Add one mobile episode in its preferred format (1080p first, see seriesPreferredCandidate). */
 async function mobAddEpisodeBest(season, episode, button = null) {
   const series = state.mobile.series;
   const group = series?.episodes.get(seriesKey(season, episode));
   if (!group?.candidates?.length) return;
-  const best = [...group.candidates]
-    .filter((c) => c.ok !== false)
-    .sort((a, b) => seriesQualityHeight(seriesQualityKey(b)) - seriesQualityHeight(seriesQualityKey(a)))[0]
-    || group.candidates[0];
+  const best = seriesPreferredCandidate(group.candidates);
   if (button) button.disabled = true;
   try {
-    await mobAddSeriesCandidate(best, season, episode, button);
+    const stream = await mobAddSeriesCandidate(best, season, episode, button);
+    if (stream) group.inPlaylist = true;
+    return stream;
   } finally {
     mobRenderSeriesCandidates();
   }
+}
+
+function mobAddSeasonBest(season) {
+  return addSeasonToPlaylist(state.mobile.series, season, {
+    renderPicker: mobRenderSeriesPicker,
+    renderCandidates: mobRenderSeriesCandidates,
+    loadSelected: mobLoadSelectedEpisodes,
+    addBest: (s, e) => mobAddEpisodeBest(s, e),
+  });
 }
 
 /** Bulk add: one playlist item per episode for the given quality row. */
@@ -5260,7 +5460,36 @@ function refreshMobile() {
   if (!items.length) {
     host.innerHTML = '<div class="meta">the playlist is empty — search above and pick a format</div>';
   } else {
-    host.innerHTML = items.map((item) => {
+    // A season of a series is one line here too (the whole season on/off,
+    // one template, remove the season); the episodes are listed under it.
+    const seasonMarkup = (line) => {
+      const first = line.items[0] || {};
+      const poster = first.poster || '';
+      const on = line.items.filter((item) => item.enabled).length;
+      const templateIds = [...new Set(line.items.map((item) => item.templateId || ''))];
+      const current = templateIds.length === 1 ? templateIds[0] : '';
+      return `
+      <div class="mob-item mob-season" style="gap:10px">
+        ${poster ? `<img src="${escapeHtml(poster)}" alt="" style="width:48px;height:72px;object-fit:cover;border-radius:6px;flex-shrink:0" loading="lazy" onerror="this.remove()">` : '<div style="width:48px;height:72px;border-radius:6px;background:var(--card2);display:grid;place-items:center;flex-shrink:0">—</div>'}
+        <div class="mob-item-main">
+          <div class="mob-title">${escapeHtml(line.show)}${line.year ? ` <span class="mut">(${line.year})</span>` : ''} · Season ${line.season}</div>
+          <div class="meta">${line.items.length} episode(s) · ${on === line.items.length ? 'all on' : `${on}/${line.items.length} on`} ${templateIds.length > 1 ? tag('mixed templates', 'warn') : ''}</div>
+          <div class="meta">${line.items.map((item) => `E${item.episode || '?'}${item.enabled ? '' : ' (off)'}`).join(' · ')}</div>
+          <div class="row" style="margin-top:6px;gap:6px">
+            <button class="btn sm" data-mob-season-toggle="${escapeHtml(line.key)}" data-enabled="${on === line.items.length ? '0' : '1'}" title="${on === line.items.length ? 'disable' : 'enable'} every episode">${on === line.items.length ? '⏸ season off' : '▶ season on'}</button>
+            <button class="btn sm" data-mob-season-prepare="${escapeHtml(line.items.map((item) => item.streamId).join(','))}" title="prepare every episode now">🔥 prepare</button>
+            <button class="btn sm ghost" data-mob-season-remove="${escapeHtml(line.key)}" title="remove the whole season from the playlist">⊖</button>
+          </div>
+        </div>
+        <select class="mob-tpl" data-mob-season-tpl="${escapeHtml(line.key)}" aria-label="FFmpeg template for ${escapeHtml(line.show)} season ${line.season}" title="FFmpeg template (all episodes)">
+          <option value="">${templateIds.length > 1 ? 'mixed' : 'guided builder'}</option>
+          ${VMPlaylist.templates().map((tpl) => `<option value="${escapeHtml(tpl.id)}"${current === tpl.id ? ' selected' : ''}>${escapeHtml(tpl.name)}</option>`).join('')}
+        </select>
+      </div>`;
+    };
+    host.innerHTML = VMPlaylist.lines().map((line) => {
+      if (line.kind === 'season') return seasonMarkup(line);
+      const item = line.item;
       const poster = item.poster || '';
       const watchUrl = item.urls?.watch || '';
       const tsUrl = item.urls?.ts || '';
