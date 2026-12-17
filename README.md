@@ -154,15 +154,20 @@ permissions, Container Manager project import, firewall, where the data lives).
 * **Series are picked per season.** Below the selected title, one card per
   season: its checkbox selects the *whole* season (there is no per-episode
   pick — a season in the playlist means all of its episodes), **+ add season**
-  resolves every episode and adds each in **Full HD**: 1080p when the episode
+  waits for the background loader to finish the season (every episode, not
+  only the open one) and adds each in **Full HD**: 1080p when the episode
   has it, otherwise the highest format *below* 1080p; a higher one (4K) only
   when nothing at or under 1080p exists (the per-episode “+ add 1080p” button
   follows the same rule), and the
   episode pills only show status (loaded, seen, ✓ in the playlist). The season
   list comes from MovieBox when the title has it, else from TMDB (needs the
-  key below), else from manual season/episode numbers. Formats resolve **on
-  demand per episode** — expanding an episode group fetches it, “load
-  selected” fetches the ticked seasons — and a **quality-coverage matrix**
+  key below), else from manual season/episode numbers. Formats resolve **in the
+  background**: ticking a season (or opening a series, for its default
+  selection) starts a loader that works through every selected episode two
+  at a time in episode order — the season card shows *3 loaded · 2 loading ·
+  3 queued*; unticking a season drops it from the queue, expanding an
+  episode group still fetches that one at once, and “load selected” waits
+  for everything ticked — and a **quality-coverage matrix**
   combines everything loaded into one row per quality (episodes covered,
   providers, bulk “add all in 1080p”). Movies keep the flat format list. The
   Mobile tab shows the same season cards, matrix and episode groups for a

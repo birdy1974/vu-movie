@@ -637,3 +637,53 @@ test('a series episode is added in Full HD first: 1080p, else the highest below 
   assert.equal(pick([{ quality: '1080p', height: 1080 }, { quality: 'FHD', height: 1080 }]), '1080p');
   assert.equal(pick([]), null);
 });
+
+test('a selected season resolves every episode in the background, and "+ add season" adds all of them', async () => {
+  const resolved = [];
+  const created = [];
+  const app = loadApp({
+    onFetch: (request) => {
+      if (request.url.startsWith('/api/find/resolve')) {
+        resolved.push(`${request.body.season}:${request.body.episode}`);
+        // Episode 3 has 4K + 720p only; the others have 1080p.
+        const qualities = request.body.episode === 3 ? ['2160p', '720p'] : ['2160p', '1080p', '720p'];
+        return json({ ok: true, candidates: qualities.map((quality) => ({ url: `https://cdn/${request.body.season}/${request.body.episode}/${quality}.mp4`, quality, kind: 'file', ok: true })) });
+      }
+      if (request.url === '/api/streams') {
+        created.push(request.body);
+        return json({ ok: true, stream: { id: `s${created.length}`, title: request.body.title } });
+      }
+      return json({ ok: true });
+    },
+  });
+  // A series selection with one provider entry, and a picker state with two seasons.
+  app.run(`
+    state.selection = { key: 'tv:the-wire', title: 'The Wire', year: 2002, kind: 'series', activeSource: '', entries: [{ url: 'https://prov/the-wire', sourceId: 'prov', title: 'The Wire', kind: 'series' }] };
+    const series = newSeriesState(state.selection);
+    series.source = 'tmdb';
+    series.seasons = [1, 2].map((season) => ({ season, name: 'Season ' + season, episodes: [1, 2, 3, 4].map((episode) => ({ episode, name: 'Episode ' + episode })) }));
+    for (const entry of series.seasons) for (const ep of entry.episodes) series.episodes.set(seriesKey(entry.season, ep.episode), { season: entry.season, episode: ep.episode, name: ep.name, seen: false, selected: false, status: 'idle', candidates: [], error: null, controller: null, open: false });
+    state.series = series;
+  `);
+  // Ticking season 1 starts the background loader for all four episodes.
+  app.run("setSeasonSelection(1, true)");
+  assert.ok(app.run('Boolean(state.series.loader)'), 'loader running');
+  await app.run('state.series.loader');
+  assert.deepEqual(resolved.sort(), ['1:1', '1:2', '1:3', '1:4'], 'every episode of the season, nothing of season 2');
+  assert.equal(app.run("[...state.series.episodes.values()].filter((g) => g.season === 1 && g.status === 'done' && g.candidates.length).length"), 4);
+  assert.equal(app.run("[...state.series.episodes.values()].filter((g) => g.season === 2 && g.status === 'idle').length"), 4);
+
+  // "+ add season" on season 2: resolves it (background loader) and adds all four, 1080p first.
+  await app.run('addSeasonBest(2)');
+  assert.deepEqual(resolved.filter((key) => key.startsWith('2:')).sort(), ['2:1', '2:2', '2:3', '2:4']);
+  assert.equal(created.length, 4, 'four episodes posted');
+  assert.deepEqual(created.map((body) => body.title), ['The Wire S02E01', 'The Wire S02E02', 'The Wire S02E03', 'The Wire S02E04']);
+  assert.deepEqual(created.map((body) => body.candidate.quality), ['1080p', '1080p', '720p', '1080p'], 'Full HD, else the one below — never 4K');
+  assert.deepEqual(created.map((body) => [body.season, body.episode]), [[2, 1], [2, 2], [2, 3], [2, 4]]);
+  assert.equal(app.run('state.series.loader'), null, 'loader idle again');
+  // Unticking a season drops it from the queue; re-ticking does not re-resolve loaded episodes.
+  const before = resolved.length;
+  app.run('setSeasonSelection(1, false); setSeasonSelection(1, true)');
+  await app.run('state.series.loader || Promise.resolve()');
+  assert.equal(resolved.length, before, 'loaded episodes are not resolved again');
+});

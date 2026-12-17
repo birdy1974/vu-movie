@@ -1890,7 +1890,8 @@ function addSeasonBest(season) {
   return addSeasonToPlaylist(state.series, season, {
     renderPicker: renderSeriesPicker,
     renderCandidates: renderSeriesCandidates,
-    loadSelected: loadSelectedEpisodes,
+    kick: kickSeriesLoader,
+    waitFor: (groups) => waitForEpisodes(state.series, groups, () => state.series === series),
     addBest: (s, e) => addEpisodeBestToPlaylist(s, e),
   });
 }
@@ -1925,11 +1926,95 @@ function seriesLabel(season, episode) {
 function abortSeriesLoads() {
   const series = state.series;
   if (!series) return;
+  series.stopLoader = true;
   for (const group of series.episodes.values()) {
     try { group.controller?.abort(); } catch { /* already settled */ }
-    if (group.status === 'loading') group.status = 'idle';
+    if (group.status === 'loading' || group.status === 'queued') group.status = 'idle';
   }
-  series.loadingAll = false;
+}
+
+/* ---------------- background episode loader ----------------
+ *
+ * Selecting a season means *all* of its episodes — so all of them are
+ * resolved, in the background, without expanding each one: a season ticked
+ * (or "+ add season", or the default selection when a series is opened)
+ * starts one loader per picker that works through every selected episode
+ * that is not loaded yet, SERIES_LOAD_CONCURRENCY at a time, in season /
+ * episode order. A season ticked while it runs joins the same queue; a
+ * season unticked drops out (its in-flight resolve is aborted). Shared by
+ * the Search tab and the Mobile tab: each passes its own loadOne().
+ */
+
+/** Selected episodes nobody resolved yet, in S/E order. */
+function seriesLoaderQueue(series) {
+  return [...series.episodes.values()]
+    .filter((group) => group.selected && (group.status === 'idle' || !group.status))
+    .sort((a, b) => a.season - b.season || a.episode - b.episode);
+}
+
+/**
+ * Start (or join) the loader of this picker state. Resolves when the queue is
+ * drained — but callers that need *specific* episodes should waitForEpisodes()
+ * on them, because the queue can keep growing.
+ */
+function startSeriesLoader(series, loadOne, { isCurrent = () => true, onProgress = () => {} } = {}) {
+  if (!series) return Promise.resolve();
+  series.stopLoader = false;
+  if (series.loader) return series.loader;
+  const loader = (async () => {
+    const workers = Array.from({ length: SERIES_LOAD_CONCURRENCY }, async () => {
+      for (;;) {
+        if (!isCurrent() || series.stopLoader) return;
+        const next = seriesLoaderQueue(series)[0];
+        if (!next) return;
+        // 'queued' keeps the other worker from taking the same episode; loadOne
+        // turns it into 'loading' at once (and 'done' / 'error' at the end).
+        next.status = 'queued';
+        try { await loadOne(next.season, next.episode); } catch { /* reported on the group */ }
+        if (next.status === 'queued') { next.status = 'idle'; return; } // could not start (selection gone)
+        onProgress();
+      }
+    });
+    await Promise.all(workers);
+  })().finally(() => {
+    if (series.loader === loader) series.loader = null;
+    onProgress();
+  });
+  series.loader = loader;
+  onProgress();
+  return loader;
+}
+
+/** Settles once none of these episodes is still being (or about to be) resolved. */
+function waitForEpisodes(series, groups, isCurrent = () => true) {
+  const busy = (group) => group.selected && (group.status === 'loading' || group.status === 'queued' || (group.status === 'idle' && series.loader));
+  return new Promise((resolve) => {
+    const tick = () => {
+      if (!isCurrent() || !groups.some(busy)) { resolve(); return; }
+      setTimeout(tick, 250);
+    };
+    tick();
+  });
+}
+
+/** Search tab: resolve every selected, unloaded episode in the background. */
+function kickSeriesLoader() {
+  const series = state.series;
+  if (!series) return Promise.resolve();
+  return startSeriesLoader(series, (season, episode) => loadSeriesEpisode(season, episode), {
+    isCurrent: () => state.series === series,
+    onProgress: () => { if (state.series === series) { renderSeriesPicker(); updateSeriesSummary(); } },
+  });
+}
+
+/** Mobile tab: the same, for its own picker state. */
+function mobKickSeriesLoader() {
+  const series = state.mobile.series;
+  if (!series) return Promise.resolve();
+  return startSeriesLoader(series, (season, episode) => mobLoadSeriesEpisode(season, episode), {
+    isCurrent: () => state.mobile.series === series,
+    onProgress: () => { if (state.mobile.series === series) { mobRenderSeriesPicker(); mobUpdateSeriesSummary(); } },
+  });
 }
 
 /** Fresh picker state for the selected series title. */
@@ -1946,7 +2031,8 @@ function newSeriesState(selection) {
     errors: [],
     collapsed: new Set(),
     episodes: new Map(),
-    loadingAll: false,
+    loader: null,       // the background loader's promise while it runs
+    stopLoader: false,
     seq: 0,
   };
 }
@@ -2119,10 +2205,9 @@ async function loadSeriesSeasons() {
     }
     renderSeriesPicker();
     renderSeriesCandidates();
-    // Auto-load the first selected episode; the rest load on expand or via
-    // "load selected".
-    const first = seriesSelectedEpisodes()[0];
-    if (first) loadSeriesEpisode(first.season, first.episode);
+    // Resolve the whole default selection in the background (the open
+    // episode first — the queue is in S/E order).
+    kickSeriesLoader();
   } catch (error) {
     if (state.series !== series) return;
     series.source = 'none';
@@ -2242,7 +2327,8 @@ function seasonCardMarkup(series, entry) {
   markEpisodesInPlaylist(series, groups);
   const selected = groups.filter((group) => group.selected).length;
   const loaded = groups.filter((group) => group.status === 'done' && (group.candidates || []).length).length;
-  const loading = groups.filter((group) => group.status === 'loading').length;
+  const loading = groups.filter((group) => group.status === 'loading' || group.status === 'queued').length;
+  const queued = groups.filter((group) => group.selected && group.status === 'idle' && series.loader).length;
   const inPlaylist = groups.filter((group) => group.inPlaylist).length;
   const collapsed = series.collapsed.has(entry.season);
   const busy = series.addingSeason === entry.season;
@@ -2255,13 +2341,13 @@ function seasonCardMarkup(series, entry) {
   return `<div class="season-card${selected && selected === groups.length ? ' on' : ''}" data-season-card="${entry.season}">
     <div class="season-card-head">
       <label class="season-check"><input type="checkbox" data-season-check="${entry.season}"${selected && selected === groups.length ? ' checked' : ''} aria-label="select season ${entry.season}"> <b>${escapeHtml(entry.name || `Season ${entry.season}`)}</b></label>
-      <span class="mut">${groups.length} episode(s)${loaded ? ` · ${loaded} loaded` : ''}${loading ? ` · ${loading} loading` : ''}</span>
+      <span class="mut">${groups.length} episode(s)${loaded ? ` · ${loaded} loaded` : ''}${loading ? ` · <span class="spin"></span> ${loading} loading` : ''}${queued ? ` · ${queued} queued` : ''}</span>
       ${status}
       <button type="button" class="btn sm pri" data-season-add="${entry.season}" ${busy || !groups.length ? 'disabled' : ''} title="put the whole season in the playlist: resolve every episode and add it in Full HD (1080p) — lower only when there is no 1080p">${busy ? '… adding' : '+ add season'}</button>
       <button type="button" class="foldbtn" data-season-toggle="${entry.season}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? 'show' : 'hide'} episodes">${collapsed ? '▸' : '▾'}</button>
     </div>
     <div class="episode-pills${collapsed ? ' hide' : ''}">
-      ${groups.map((group) => `<span class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' ? ' busy' : ''}${group.status === 'error' ? ' failed' : ''}${group.seen ? ' seen' : ''}${group.inPlaylist ? ' added' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.seen ? ' — seen (Watcharr)' : ''}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}${group.status === 'error' ? ' — no format found' : ''}${group.inPlaylist ? ' — in the playlist' : ''}">
+      ${groups.map((group) => `<span class="ep-pill${group.selected ? ' on' : ''}${group.status === 'done' ? ' loaded' : ''}${group.status === 'loading' || group.status === 'queued' ? ' busy' : ''}${group.status === 'error' ? ' failed' : ''}${group.seen ? ' seen' : ''}${group.inPlaylist ? ' added' : ''}" title="${escapeHtml(group.name || `Episode ${group.episode}`)}${group.seen ? ' — seen (Watcharr)' : ''}${group.status === 'done' ? ` — ${(group.candidates || []).length} format(s) loaded` : ''}${group.status === 'error' ? ' — no format found' : ''}${group.inPlaylist ? ' — in the playlist' : ''}">
         <span>E${String(group.episode).padStart(2, '0')}</span>${group.inPlaylist ? '<span aria-hidden="true">✓</span>' : ''}
       </span>`).join('') || '<span class="meta">no episodes listed</span>'}
     </div>
@@ -2280,14 +2366,19 @@ async function addSeasonToPlaylist(series, season, fns) {
   const groups = [...series.episodes.values()].filter((group) => group.season === number);
   if (!groups.length) return;
   series.addingSeason = number;
-  for (const group of groups) group.selected = true;
+  for (const group of groups) {
+    group.selected = true;
+    if (group.status === 'error') { group.status = 'idle'; group.candidates = []; group.error = null; } // one more try
+  }
   fns.renderPicker();
   fns.renderCandidates();
-  toast(`Season ${number}: resolving ${groups.length} episode(s)…`, 'info', 5000);
+  const unloaded = groups.filter((group) => group.status !== 'done').length;
+  if (unloaded) toast(`Season ${number}: resolving ${unloaded} of ${groups.length} episode(s) in the background…`, 'info', 5000);
   let added = 0;
   let failed = 0;
   try {
-    await fns.loadSelected({ announce: false });
+    fns.kick();
+    await fns.waitFor(groups);
     for (const group of groups.sort((a, b) => a.episode - b.episode)) {
       if (!(group.candidates || []).length) { failed += 1; continue; }
       const stream = await fns.addBest(group.season, group.episode);
@@ -2311,8 +2402,10 @@ function updateSeriesSummary() {
   const selected = seriesSelectedEpisodes();
   const loaded = selected.filter((group) => group.status === 'done').length;
   const loading = selected.filter((group) => group.status === 'loading').length;
+  const queued = selected.filter((group) => group.status === 'queued' || (group.status === 'idle' && series.loader)).length;
+  const failed = selected.filter((group) => group.status === 'error').length;
   host.textContent = selected.length
-    ? `${selected.length} episode(s) selected · ${loaded} loaded${loading ? ` · ${loading} loading` : ''}`
+    ? `${selected.length} episode(s) selected · ${loaded} loaded${loading ? ` · ${loading} loading` : ''}${queued ? ` · ${queued} queued` : ''}${failed ? ` · ${failed} without a format` : ''}`
     : 'nothing selected';
 }
 
@@ -2322,18 +2415,23 @@ function setSeasonSelection(season, selected) {
   for (const group of series.episodes.values()) {
     if (group.season !== Number(season)) continue;
     group.selected = selected;
-    if (!selected && group.status === 'loading') { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
+    if (!selected && (group.status === 'loading' || group.status === 'queued')) { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
   }
   renderSeriesPicker();
   renderSeriesCandidates();
+  if (selected) kickSeriesLoader();
 }
 
 function setAllSeasons(selected) {
   const series = state.series;
   if (!series) return;
-  for (const group of series.episodes.values()) group.selected = selected;
+  for (const group of series.episodes.values()) {
+    group.selected = selected;
+    if (!selected && (group.status === 'loading' || group.status === 'queued')) { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
+  }
   renderSeriesPicker();
   renderSeriesCandidates();
+  if (selected) kickSeriesLoader();
 }
 
 /* ---------------- per-episode on-demand resolve ---------------- */
@@ -2432,31 +2530,29 @@ async function loadSeriesEpisode(season, episode, { force = false } = {}) {
   }
 }
 
-/** Resolve every selected episode with a small concurrency (browser sniffs are slow). */
+/**
+ * "load selected": every selected episode through the background loader
+ * (failed ones get another try; `force` reloads the loaded ones too), and
+ * wait until they are all in.
+ */
 async function loadSelectedEpisodes({ announce = false, force = false } = {}) {
   const series = state.series;
   if (!series) return;
-  const queue = seriesSelectedEpisodes().filter((group) =>
-    force || (group.status !== 'done' && group.status !== 'loading'));
-  if (!queue.length) {
+  const selected = seriesSelectedEpisodes();
+  for (const group of selected) {
+    if (group.status === 'error' || (force && group.status === 'done')) { group.status = 'idle'; group.candidates = []; group.error = null; }
+  }
+  const queue = seriesLoaderQueue(series);
+  if (!queue.length && !series.loader) {
     if (announce) toast('Every selected episode is already loaded', 'info', 3000);
     return;
   }
   if (queue.length > 25) {
     toast(`Loading ${queue.length} episodes — each browser-source episode costs a full page sniff`, 'warn', 8000);
   }
-  series.loadingAll = true;
-  updateSeriesSummary();
-  let index = 0;
-  const workers = Array.from({ length: Math.min(SERIES_LOAD_CONCURRENCY, queue.length) }, async () => {
-    while (index < queue.length && state.series === series && series.loadingAll) {
-      const next = queue[index++];
-      await loadSeriesEpisode(next.season, next.episode, { force });
-    }
-  });
-  await Promise.all(workers);
+  kickSeriesLoader();
+  await waitForEpisodes(series, selected, () => state.series === series);
   if (state.series !== series) return;
-  series.loadingAll = false;
   updateSeriesSummary();
   if (announce) {
     const loaded = seriesLoadedEpisodes().length;
@@ -2523,7 +2619,9 @@ function seriesEpisodeGroupMarkup(group, providerCount = null) {
       ? tag(`${(group.candidates || []).filter((c) => c.ok !== false).length}/${(group.candidates || []).length} playable`, (group.candidates || []).some((c) => c.ok !== false) ? 'ok' : 'err')
       : group.status === 'error'
         ? tag('failed', 'err')
-        : tag('not loaded');
+        : group.status === 'queued'
+          ? tag('queued', 'info')
+          : tag('not loaded');
   const title = group.name && group.name !== `Episode ${group.episode}` ? ` — ${escapeHtml(group.name)}` : '';
   let body = '';
   if (group.status === 'loading') {
@@ -4997,11 +5095,11 @@ async function mobileAdd(index) {
 function mobAbortSeriesLoads() {
   const series = state.mobile.series;
   if (!series) return;
+  series.stopLoader = true;
   for (const group of series.episodes.values()) {
     try { group.controller?.abort(); } catch { /* already settled */ }
-    if (group.status === 'loading') group.status = 'idle';
+    if (group.status === 'loading' || group.status === 'queued') group.status = 'idle';
   }
-  series.loadingAll = false;
   series.seq = (series.seq || 0) + 1;
 }
 
@@ -5107,8 +5205,7 @@ async function mobLoadSeriesSeasons() {
     }
     mobRenderSeriesPicker();
     mobRenderSeriesCandidates();
-    const first = mobSeriesSelectedEpisodes()[0];
-    if (first) mobLoadSeriesEpisode(first.season, first.episode);
+    mobKickSeriesLoader();
   } catch (error) {
     if (state.mobile.series !== series) return;
     series.source = 'none';
@@ -5190,8 +5287,10 @@ function mobUpdateSeriesSummary() {
   const selected = mobSeriesSelectedEpisodes();
   const loaded = selected.filter((group) => group.status === 'done').length;
   const loading = selected.filter((group) => group.status === 'loading').length;
+  const queued = selected.filter((group) => group.status === 'queued' || (group.status === 'idle' && series.loader)).length;
+  const failed = selected.filter((group) => group.status === 'error').length;
   host.textContent = selected.length
-    ? `${selected.length} episode(s) selected · ${loaded} loaded${loading ? ` · ${loading} loading` : ''}`
+    ? `${selected.length} episode(s) selected · ${loaded} loaded${loading ? ` · ${loading} loading` : ''}${queued ? ` · ${queued} queued` : ''}${failed ? ` · ${failed} without a format` : ''}`
     : 'nothing selected';
 }
 
@@ -5201,18 +5300,23 @@ function mobSetSeasonSelection(season, selected) {
   for (const group of series.episodes.values()) {
     if (group.season !== Number(season)) continue;
     group.selected = selected;
-    if (!selected && group.status === 'loading') { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
+    if (!selected && (group.status === 'loading' || group.status === 'queued')) { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
   }
   mobRenderSeriesPicker();
   mobRenderSeriesCandidates();
+  if (selected) mobKickSeriesLoader();
 }
 
 function mobSetAllSeasons(selected) {
   const series = state.mobile.series;
   if (!series) return;
-  for (const group of series.episodes.values()) group.selected = selected;
+  for (const group of series.episodes.values()) {
+    group.selected = selected;
+    if (!selected && (group.status === 'loading' || group.status === 'queued')) { group.controller?.abort(); group.status = 'idle'; group.candidates = []; group.error = null; }
+  }
   mobRenderSeriesPicker();
   mobRenderSeriesCandidates();
+  if (selected) mobKickSeriesLoader();
 }
 
 /**
@@ -5301,31 +5405,25 @@ async function mobLoadSeriesEpisode(season, episode, { force = false } = {}) {
   mobUpdateSeriesSummary();
 }
 
-/** Resolve every selected episode with a small concurrency (browser sniffs are slow). */
+/** Mobile "load selected": the background loader, awaited for the selection (see loadSelectedEpisodes). */
 async function mobLoadSelectedEpisodes({ announce = false, force = false } = {}) {
   const series = state.mobile.series;
   if (!series) return;
-  const queue = mobSeriesSelectedEpisodes().filter((group) =>
-    force || (group.status !== 'done' && group.status !== 'loading'));
-  if (!queue.length) {
+  const selected = mobSeriesSelectedEpisodes();
+  for (const group of selected) {
+    if (group.status === 'error' || (force && group.status === 'done')) { group.status = 'idle'; group.candidates = []; group.error = null; }
+  }
+  const queue = seriesLoaderQueue(series);
+  if (!queue.length && !series.loader) {
     if (announce) toast('Every selected episode is already loaded', 'info', 3000);
     return;
   }
   if (queue.length > 25) {
     toast(`Loading ${queue.length} episodes — each browser-source episode costs a full page sniff`, 'warn', 8000);
   }
-  series.loadingAll = true;
-  mobUpdateSeriesSummary();
-  let index = 0;
-  const workers = Array.from({ length: Math.min(SERIES_LOAD_CONCURRENCY, queue.length) }, async () => {
-    while (index < queue.length && state.mobile.series === series && series.loadingAll) {
-      const next = queue[index++];
-      await mobLoadSeriesEpisode(next.season, next.episode, { force });
-    }
-  });
-  await Promise.all(workers);
+  mobKickSeriesLoader();
+  await waitForEpisodes(series, selected, () => state.mobile.series === series);
   if (state.mobile.series !== series) return;
-  series.loadingAll = false;
   mobUpdateSeriesSummary();
   if (announce) {
     const loaded = mobSeriesLoadedEpisodes().length;
@@ -5419,7 +5517,8 @@ function mobAddSeasonBest(season) {
   return addSeasonToPlaylist(state.mobile.series, season, {
     renderPicker: mobRenderSeriesPicker,
     renderCandidates: mobRenderSeriesCandidates,
-    loadSelected: mobLoadSelectedEpisodes,
+    kick: mobKickSeriesLoader,
+    waitFor: (groups) => waitForEpisodes(state.mobile.series, groups, () => state.mobile.series === series),
     addBest: (s, e) => mobAddEpisodeBest(s, e),
   });
 }
