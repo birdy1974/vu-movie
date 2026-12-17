@@ -1870,15 +1870,12 @@ async function addQualityToPlaylist(quality) {
   renderSeriesCandidates();
 }
 
-/** Add the single best playable candidate of one episode. */
+/** Add one episode in its preferred format (1080p first, see seriesPreferredCandidate). */
 async function addEpisodeBestToPlaylist(season, episode, button = null) {
   const series = state.series;
   const group = series?.episodes.get(seriesKey(season, episode));
   if (!group?.candidates?.length) return;
-  const best = [...group.candidates]
-    .filter((c) => c.ok !== false)
-    .sort((a, b) => seriesQualityHeight(seriesQualityKey(b)) - seriesQualityHeight(seriesQualityKey(a)))[0]
-    || group.candidates[0];
+  const best = seriesPreferredCandidate(group.candidates);
   if (button) button.disabled = true;
   try {
     const stream = await addCandidateToPlaylist(-1, { candidate: best, season, episode, button });
@@ -1974,6 +1971,35 @@ function seriesQualityHeight(quality) {
   const match = /(\d{3,4})\s*p?/.exec(text);
   const height = match ? Number(match[1]) : 0;
   return height > 200 && height < 5000 ? height : 0;
+}
+
+/** The resolution a series episode is added in when nothing else is asked for. */
+const SERIES_PREFERRED_HEIGHT = 1080;
+
+/**
+ * The format a series episode gets by default ("+ add best", "+ add season"):
+ * **Full HD (1080p) first** — not higher: a 4K episode is a lot of bytes and
+ * transcode for a box that shows it at 1080p anyway — then the highest
+ * resolution *below* 1080p when there is no 1080p, and a higher one only when
+ * nothing at or under 1080p exists. Playable candidates win over unprobed
+ * ones; an unplayable (ok === false) one is the last resort.
+ */
+function seriesPreferredCandidate(candidates = [], preferred = SERIES_PREFERRED_HEIGHT) {
+  const list = (candidates || []).filter(Boolean);
+  if (!list.length) return null;
+  const rank = (candidate) => {
+    const height = seriesQualityHeight(seriesQualityKey(candidate));
+    if (height === preferred) return [0, 0];
+    if (height && height < preferred) return [1, preferred - height];
+    if (height > preferred) return [2, height - preferred];
+    return [3, 0]; // unknown resolution: after anything we can judge
+  };
+  const pick = (pool) => [...pool].sort((a, b) => {
+    const [ta, da] = rank(a);
+    const [tb, db] = rank(b);
+    return ta - tb || da - db;
+  })[0] || null;
+  return pick(list.filter((c) => c.ok !== false)) || pick(list);
 }
 
 function seriesQualityKey(candidate) {
@@ -2231,7 +2257,7 @@ function seasonCardMarkup(series, entry) {
       <label class="season-check"><input type="checkbox" data-season-check="${entry.season}"${selected && selected === groups.length ? ' checked' : ''} aria-label="select season ${entry.season}"> <b>${escapeHtml(entry.name || `Season ${entry.season}`)}</b></label>
       <span class="mut">${groups.length} episode(s)${loaded ? ` · ${loaded} loaded` : ''}${loading ? ` · ${loading} loading` : ''}</span>
       ${status}
-      <button type="button" class="btn sm pri" data-season-add="${entry.season}" ${busy || !groups.length ? 'disabled' : ''} title="put the whole season in the playlist: resolve every episode and add its best playable format">${busy ? '… adding' : '+ add season'}</button>
+      <button type="button" class="btn sm pri" data-season-add="${entry.season}" ${busy || !groups.length ? 'disabled' : ''} title="put the whole season in the playlist: resolve every episode and add it in Full HD (1080p) — lower only when there is no 1080p">${busy ? '… adding' : '+ add season'}</button>
       <button type="button" class="foldbtn" data-season-toggle="${entry.season}" aria-expanded="${collapsed ? 'false' : 'true'}" title="${collapsed ? 'show' : 'hide'} episodes">${collapsed ? '▸' : '▾'}</button>
     </div>
     <div class="episode-pills${collapsed ? ' hide' : ''}">
@@ -2244,7 +2270,8 @@ function seasonCardMarkup(series, entry) {
 
 /**
  * Put a whole season in the playlist: select it, resolve every episode that
- * is not loaded yet, add the best playable format of each. Shared by the
+ * is not loaded yet, add each in Full HD (1080p; lower only when there is
+ * no 1080p — seriesPreferredCandidate). Shared by the
  * Search tab and the Mobile tab through the `fns` they pass in.
  */
 async function addSeasonToPlaylist(series, season, fns) {
@@ -2506,7 +2533,7 @@ function seriesEpisodeGroupMarkup(group, providerCount = null) {
     body = `<div class="meta"><span class="spin"></span> resolving ${count} provider(s)…</div>`;
   } else if (group.status === 'done' && (group.candidates || []).length) {
     body = `<div class="ep-group-actions">
-        <button type="button" class="btn sm pri" data-series-add-best="${key}">+ add best (${escapeHtml(seriesQualityKey((group.candidates || []).find((c) => c.ok !== false) || group.candidates[0]))})</button>
+        <button type="button" class="btn sm pri" data-series-add-best="${key}" title="add this episode in Full HD when it has it, else the highest below 1080p">+ add ${escapeHtml(seriesQualityKey(seriesPreferredCandidate(group.candidates)))}</button>
         <button type="button" class="btn sm ghost" data-series-reload="${key}">↻ reload</button>
         ${group.error ? `<span class="mut">${escapeHtml(group.error)}</span>` : ''}
       </div>
@@ -5337,15 +5364,12 @@ async function mobAddSeriesCandidate(candidate, season, episode, button = null) 
   }
 }
 
-/** Add the single best playable candidate of one mobile episode. */
+/** Add one mobile episode in its preferred format (1080p first, see seriesPreferredCandidate). */
 async function mobAddEpisodeBest(season, episode, button = null) {
   const series = state.mobile.series;
   const group = series?.episodes.get(seriesKey(season, episode));
   if (!group?.candidates?.length) return;
-  const best = [...group.candidates]
-    .filter((c) => c.ok !== false)
-    .sort((a, b) => seriesQualityHeight(seriesQualityKey(b)) - seriesQualityHeight(seriesQualityKey(a)))[0]
-    || group.candidates[0];
+  const best = seriesPreferredCandidate(group.candidates);
   if (button) button.disabled = true;
   try {
     const stream = await mobAddSeriesCandidate(best, season, episode, button);

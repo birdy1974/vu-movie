@@ -154,7 +154,10 @@ permissions, Container Manager project import, firewall, where the data lives).
 * **Series are picked per season.** Below the selected title, one card per
   season: its checkbox selects the *whole* season (there is no per-episode
   pick — a season in the playlist means all of its episodes), **+ add season**
-  resolves every episode and adds the best playable format of each, and the
+  resolves every episode and adds each in **Full HD**: 1080p when the episode
+  has it, otherwise the highest format *below* 1080p; a higher one (4K) only
+  when nothing at or under 1080p exists (the per-episode “+ add 1080p” button
+  follows the same rule), and the
   episode pills only show status (loaded, seen, ✓ in the playlist). The season
   list comes from MovieBox when the title has it, else from TMDB (needs the
   key below), else from manual season/episode numbers. Formats resolve **on
