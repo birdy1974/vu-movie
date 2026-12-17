@@ -1105,7 +1105,7 @@ export async function bouquet(baseUrl, { serviceType = null } = {}) {
     ...bouquetSeriesFields(stream),
   }));
   const type = serviceType || getConfig().enigma2.serviceType || 4097;
-  const built = enigma2.buildBouquet({ name: name(), serviceType: type, entries });
+  const built = enigma2.buildBouquet({ name: name(), serviceType: type, entries, layout: getConfig().enigma2.seriesLayout });
   return { ...built, count: entries.length, warnings: bouquetContainerWarnings(streams, built.serviceType) };
 }
 

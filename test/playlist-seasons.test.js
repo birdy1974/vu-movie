@@ -73,12 +73,21 @@ test('a season is one unit: its episodes stay together and in episode order howe
   assert.deepEqual(again, ['w11', 'w12', 'w13', 'w21', 'heat'], 'the season claims the position of its first episode');
 });
 
-test('the bouquet of the playlist is show → season → episodes with markers', async () => {
+test('the bouquet of the playlist is vu-movie (TV) / The Wire S01 / The Wire S01E01 … (season bouquets); markers on request', async () => {
   const built = await playlist.bouquet('http://nas:8080');
-  const names = built.text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
-  assert.deepEqual(names, ['The Wire', 'The Wire - Season 1', 'The Wire S01E01', 'The Wire S01E02', 'The Wire S01E03', 'The Wire - Season 2', 'The Wire S02E01', 'Heat (1995)']);
+  const top = built.text.split('\n').filter((line) => line.startsWith('#DESCRIPTION')).map((line) => line.slice(13));
+  assert.deepEqual(top, ['The Wire S01', 'The Wire S02', 'Heat (1995)']);
+  assert.deepEqual(built.children.map((child) => child.name), ['The Wire S01', 'The Wire S02']);
+  const s1 = built.children[0].text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
+  assert.deepEqual(s1, ['The Wire S01E01', 'The Wire S01E02', 'The Wire S01E03']);
   assert.equal(built.count, 5);
-  assert.equal(built.markers, 3);
+
+  config.saveConfig({ enigma2: { seriesLayout: 'markers' } });
+  const flat = await playlist.bouquet('http://nas:8080');
+  const names = flat.text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
+  assert.deepEqual(names, ['The Wire', 'The Wire - Season 1', 'The Wire S01E01', 'The Wire S01E02', 'The Wire S01E03', 'The Wire - Season 2', 'The Wire S02E01', 'Heat (1995)']);
+  assert.equal(flat.markers, 3);
+  config.saveConfig({ enigma2: { seriesLayout: 'seasons' } });
 });
 
 test('season routes: one patch / one removal for every episode; GET carries groups', async (t) => {

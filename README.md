@@ -572,14 +572,32 @@ page instead of from guesswork.
 
 ### Enigma2 bouquet
 * Generates `userbouquet.<name>.tv` with `#SERVICE <type>:…` entries and
-  `#DESCRIPTION` lines. Movies are one service each, in playlist order. A
-  series is written as the **show → season → episodes** structure
+  `#DESCRIPTION` lines. Movies are one service each, in playlist order.
+  **Series are nested season bouquets** (Settings → Enigma2 → *Series
+  layout* = `seasons`, `ENIGMA2_SERIES_LAYOUT`, the default), the structure
   [stalker-proxy-manager](https://github.com/birdy1974/stalker-proxy-manager)
-  uses: a marker (`1:64:…`) with the show's name, a marker `Show - Season N`
-  per season, then the episodes as `Show S01E02` in episode order — on the
-  box a show is one block with its seasons as headings, wherever its
-  episodes sit in the playlist. Markers get no EPG entry; the EPG mapping
-  follows the written order.
+  writes: on the box it reads
+
+  ```
+  vu-movie (TV)
+  ├─ Dune (2024)
+  ├─ Trinity S01            → userbouquet.vu-movie.trinity-s01.tv
+  │   ├─ Trinity S01E01
+  │   └─ Trinity S01E02
+  └─ Trinity S02            → userbouquet.vu-movie.trinity-s02.tv
+  ```
+
+  Every show + season gets its own file `userbouquet.<name>.<show>-sNN.tv`
+  (`#NAME Trinity S01`, episodes `Trinity S01E01` in episode order), and the
+  main bouquet points at it with a `1:7:1:…:FROM BOUQUET "…" ORDER BY
+  bouquet` entry at the place the show first appears in the playlist — a show
+  is one block wherever its episodes sit. A push uploads the season files
+  before the main bouquet, and removes season files of ours that the playlist
+  no longer has; only the main bouquet is listed in `bouquets.tv`. The
+  **preview** shows every file. With `markers` everything is one file: a
+  marker (`1:64:…`) with the show's name, a marker `Show - Season N` per
+  season, then the episodes — markers get no EPG entry. In both layouts the
+  EPG mapping follows the written order (main file, then the season files).
 * **Push automatically on playlist changes** (Settings → Enigma2,
   `ENIGMA2_AUTO_PUSH=true`, off by default): every change to the playlist —
   a title added or removed, the order changed, an item enabled or disabled,

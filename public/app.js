@@ -3758,9 +3758,11 @@ async function refreshBouquetPreview() {
   try {
     const data = await api('/api/playlist/enigma2', { method: 'POST', body: {}, silent: true });
     const bouquet = data.bouquet || data;
-    $('#e2-preview').textContent = bouquet.text || '—';
-    $('#e2-file').textContent = bouquet.fileName || 'userbouquet.vu-movie.tv';
-    $('#e2-count').textContent = `${bouquet.entries ?? 0} entries`;
+    $('#e2-preview').textContent = bouquet.fullText || bouquet.text || '—';
+    $('#e2-file').textContent = (bouquet.children || []).length
+      ? `${bouquet.fileName || 'userbouquet.vu-movie.tv'} + ${bouquet.children.length} season bouquet${bouquet.children.length === 1 ? '' : 's'}`
+      : (bouquet.fileName || 'userbouquet.vu-movie.tv');
+    $('#e2-count').textContent = `${bouquet.entries ?? 0} entries${(bouquet.children || []).length ? ` · ${bouquet.children.length} season folder${bouquet.children.length === 1 ? '' : 's'}` : ''}`;
     // Which player on the box these entries open — the half of the story that
     // decides whether a Matroska output plays or shows a black screen.
     const player = $('#e2-player');
@@ -3812,7 +3814,7 @@ async function pushBouquet({ dryRun = false } = {}) {
       data.epg ? `EPG: ${data.epg.message}` : '',
       data.reload ? `reload: ${data.reload.ok ? 'ok' : data.reload.error || 'failed'}` : '',
     ].filter(Boolean);
-    if (log) log.textContent = lines.join('\n') + (data.bouquet?.text ? `\n\n${data.bouquet.text.slice(0, 4000)}` : '');
+    if (log) log.textContent = lines.join('\n') + ((data.bouquet?.fullText || data.bouquet?.text) ? `\n\n${(data.bouquet.fullText || data.bouquet.text).slice(0, 4000)}` : '');
     const warned = (data.warnings || []).length;
     toast(dryRun ? 'Dry run finished' : (data.ok ? 'Bouquet pushed' : `Push failed: ${data.error || 'unknown error'}`),
       warned ? 'warn' : (data.ok ? 'ok' : 'err'), warned ? 12000 : 6000);
@@ -4105,6 +4107,7 @@ const SETTINGS_SECTIONS = [
       ['host', 'text'], ['port', 'number'], ['username', 'text'], ['password', 'password'],
       ['bouquetName', 'text'], ['rootDir', 'text'], ['serviceType', 'select', ENIGMA2_SERVICE_TYPE_OPTIONS],
       ['ftpEnabled', 'bool'], ['ftpPort', 'number'], ['autoPush', 'bool'], ['autoPushDelaySec', 'number'],
+      ['seriesLayout', 'select', ['seasons', 'markers']],
     ],
   },
   {
@@ -4210,6 +4213,7 @@ const SETTINGS_LABELS = {
   'enigma2.ftpEnabled': ['FTP upload', 'Upload the bouquet and subtitles over FTP instead of HTTP.'],
   'enigma2.ftpPort': ['FTP port', '21 by default.'],
   'enigma2.autoPush': ['Push automatically on playlist changes', 'When the playlist changes — a title added or removed, the order changed, an item enabled or disabled, another template or subtitle, a stream deleted — the updated bouquet (and its EPG) is pushed to the box by itself, exactly like pressing “push bouquet” on the Playlist tab. Turning this on pushes the current list once. Needs FTP (or a mounted /etc/enigma2) like a manual push.'],
+  'enigma2.seriesLayout': ['Series layout', '“seasons” (default): every show + season is a nested bouquet of its own — on the box: vu-movie (TV) / Trinity S01 / Trinity S01E01 … — like stalker-proxy-manager’s season bouquets; season files that leave the playlist are removed from the box on the next push. “markers”: one file, with a show marker and a “Show - Season N” marker above the episodes.'],
   'enigma2.autoPushDelaySec': ['Auto push delay (s)', 'How long a burst of edits is collected before the one push that follows — re-ordering five items or ticking three boxes is one upload. 0 = push right away; 5 by default.'],
 
   'scraper.browserConcurrency': ['Browser concurrency', 'How many headless pages may resolve at the same time.'],

@@ -79,51 +79,91 @@ export function episodeCode(season, episode) {
   return Number(episode) > 0 ? `${s}E${String(Number(episode)).padStart(2, '0')}` : s;
 }
 
+/** How a series is laid out on the box (Settings → Enigma2 → Series layout). */
+export const SERIES_LAYOUTS = ['seasons', 'markers'];
+export function normaliseSeriesLayout(value, fallback = 'seasons') {
+  const text = String(value || '').trim().toLowerCase();
+  return SERIES_LAYOUTS.includes(text) ? text : fallback;
+}
+
+/** "Trinity S01" — the label of a season as the box shows it. */
+export function seasonLabel(show, season) {
+  return `${String(show || 'Series').trim()} S${String(Number(season) || 0).padStart(2, '0')}`;
+}
+
+/** Safe part of a bouquet file name (`userbouquet.<name>.<slug>.tv`). */
+export function bouquetSlug(text, max = 40) {
+  return String(text || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, max).replace(/-+$/g, '') || 'x';
+}
+
+function bouquetFileBase(name) {
+  return String(name || 'vu-movie').replace(/[^A-Za-z0-9._-]/g, '') || 'vu-movie';
+}
+
+/** The `#SERVICE` line that nests another bouquet (a folder on the box). */
+export function bouquetRefLine(fileName) {
+  return `#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "${fileName}" ORDER BY bouquet`;
+}
+
 /**
- * Build the bouquet file content.
+ * Build the bouquet file(s).
  * @param {object} o
  * @param {string} o.name      bouquet name ("vu-movie")
  * @param {number} o.serviceType  4097 | 5001 | 5002 | 1 — picks the box's player
  * @param {object[]} o.entries [{ title, url, description, poster, subtitle, series, season, episode }]
+ * @param {string} o.layout    'seasons' (default) | 'markers'
  *
- * Movies are one `#SERVICE` + `#DESCRIPTION` each, in playlist order. A
- * series is written as the show → season → episode structure stalker-proxy-
- * manager uses: a **marker** with the show's name, a marker `Show - Season N`
- * per season, then the episodes as `Show S01E02`. All seasons of one show are
- * kept together where the show first appears in the playlist (seasons in
- * playlist order, episodes by number), so the box shows one block per series
- * whatever the order the items were added in.
+ * Movies are one `#SERVICE` + `#DESCRIPTION` each, in playlist order.
+ *
+ * A series gets the structure stalker-proxy-manager writes with its
+ * `season_bouquets` layout — **`seasons`**: every show + season is a bouquet
+ * of its own (`userbouquet.vu-movie.trinity-s01.tv`, `#NAME Trinity S01`)
+ * listing the episodes as `Trinity S01E01`, and the main bouquet references
+ * it where the show first appears in the playlist, so on the box it reads
+ * `vu-movie (TV) / Trinity S01 / Trinity S01E01`. The alternative
+ * **`markers`** keeps everything in one file: a 1:64 marker with the show's
+ * name, a marker `Show - Season N` per season, then the episodes.
  *
  * The result carries `serviceType` and `player` next to the text, so the
  * preview and the push log can say *which player on the box* these entries
  * open — that is the half of the story the container warning on the relay
  * needs to be readable ("Matroska + GStreamer" is a black screen, "Matroska +
  * exteplayer3" is the combination that shows a soft subtitle track). It also
- * carries `services`: the playable entries in the order they were written,
- * which the EPG mapping needs because that order is not the input order.
+ * carries `services`: every playable entry in the order it was written
+ * (main file first, then the season files), which the EPG mapping needs
+ * because that order is not the input order; `children` are the season
+ * files; `fileNames` every file the push writes.
  */
-export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = [] }) {
+export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = [], layout = 'seasons' } = {}) {
   const service = describeEnigma2ServiceType(normaliseEnigma2ServiceType(serviceType, 4097));
-  const lines = [`#NAME ${name} (TV)`];
+  const seriesLayout = normaliseSeriesLayout(layout);
+  const base = bouquetFileBase(name);
+  const fileName = `userbouquet.${base}.tv`;
   const used = new Set();
-  const services = [];
   let count = 0;
   let markers = 0;
 
-  const write = (entry, label) => {
+  /** One bouquet file being written. */
+  const file = (title, fname) => ({ title, fileName: fname, lines: [`#NAME ${title}`], services: [], entries: 0, topLevel: 0 });
+  const write = (target, entry, label) => {
     let ref = serviceRef({ url: entry.url, name: label, type: service.type });
     // Duplicate service references are dropped by Enigma2 → disambiguate.
     if (used.has(ref)) ref = `${ref}${count}`;
     used.add(ref);
-    lines.push(ref);
-    lines.push(`#DESCRIPTION ${entry.description || label}`);
-    services.push({ ref: ref.slice('#SERVICE '.length), entry });
+    target.lines.push(ref, `#DESCRIPTION ${entry.description || label}`);
+    target.services.push({ ref: ref.slice('#SERVICE '.length), entry });
+    target.entries += 1;
+    target.topLevel += 1;
     count += 1;
   };
-  const marker = (label) => { lines.push(...markerLines(label)); markers += 1; };
+  const marker = (target, label) => { target.lines.push(...markerLines(label)); markers += 1; };
+  const movieLabel = (entry) => entry.label || `${entry.title}${entry.year ? ` (${entry.year})` : ''}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
+  const episodeLabel = (show, season, entry) => entry.label || `${show} ${episodeCode(season, entry.episode)}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
+  const byEpisode = (a, b) => (Number(a.episode) || 0) - (Number(b.episode) || 0);
 
   // Playlist order, with every episode of a show folded into the show's first
-  // position: [movie, movie, { series, seasons: Map(season → [episodes]) }, …]
+  // position: [movie, movie, { show, seasons: Map(season → [episodes]) }, …]
   const sequence = [];
   const shows = new Map();
   for (const entry of entries) {
@@ -142,34 +182,77 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
     block.seasons.get(season).push(entry);
   }
 
+  const main = file(`${name} (TV)`, fileName);
+  const children = [];
+  const slugs = new Set();
   for (const step of sequence) {
-    if (!step.seasons) {
-      const label = step.label || `${step.title}${step.year ? ` (${step.year})` : ''}${step.subtitle ? ` [${step.subtitle}]` : ''}`;
-      write(step, label);
+    if (!step.seasons) { write(main, step, movieLabel(step)); continue; }
+    if (seriesLayout === 'markers') {
+      marker(main, step.show);
+      for (const [season, episodes] of step.seasons) {
+        marker(main, `${step.show} - Season ${season}`);
+        for (const entry of [...episodes].sort(byEpisode)) {
+          const label = episodeLabel(step.show, season, entry);
+          write(main, { ...entry, description: label }, label);
+        }
+      }
       continue;
     }
-    marker(step.show);
+    // seasons: one nested bouquet per show + season.
     for (const [season, episodes] of step.seasons) {
-      marker(`${step.show} - Season ${season}`);
-      const ordered = [...episodes].sort((a, b) => (Number(a.episode) || 0) - (Number(b.episode) || 0));
-      for (const entry of ordered) {
-        const label = entry.label || `${step.show} ${episodeCode(season, entry.episode)}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
-        write({ ...entry, description: label }, label);
+      const label = seasonLabel(step.show, season);
+      let slug = `${bouquetSlug(step.show)}-s${String(season).padStart(2, '0')}`;
+      for (let n = 2; slugs.has(slug); n += 1) slug = `${bouquetSlug(step.show)}-s${String(season).padStart(2, '0')}-${n}`;
+      slugs.add(slug);
+      const child = file(label, `userbouquet.${base}.${slug}.tv`);
+      child.show = step.show;
+      child.season = season;
+      for (const entry of [...episodes].sort(byEpisode)) {
+        const text = episodeLabel(step.show, season, entry);
+        write(child, { ...entry, description: text }, text);
       }
+      children.push(child);
+      main.lines.push(bouquetRefLine(child.fileName), `#DESCRIPTION ${label.replace(/\s+/g, ' ').trim()}`);
+      main.topLevel += 1;
     }
   }
 
+  const finish = (target) => ({
+    name: target.title,
+    fileName: target.fileName,
+    text: `${target.lines.join('\n')}\n`,
+    entries: target.entries,
+    services: target.services,
+    ...(target.show ? { show: target.show, season: target.season } : {}),
+  });
+  const mainOut = finish(main);
+  const childOut = children.map(finish);
+  const fullText = [mainOut, ...childOut].map((item, index) => (index ? `\n# ── ${item.fileName} ──\n${item.text}` : item.text)).join('');
   return {
     name,
-    text: `${lines.join('\n')}\n`,
+    layout: seriesLayout,
+    text: mainOut.text,
+    fullText,
     entries: count,
     markers,
-    services,
-    fileName: `userbouquet.${name.replace(/[^A-Za-z0-9._-]/g, '')}.tv`,
-    bouquetsLine: `#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.${name.replace(/[^A-Za-z0-9._-]/g, '')}.tv" ORDER BY bouquet`,
+    // Lines Enigma2 lists directly under the main bouquet: movies + season folders.
+    topLevel: main.topLevel,
+    services: [...mainOut.services, ...childOut.flatMap((child) => child.services)],
+    children: childOut,
+    fileName,
+    fileNames: [fileName, ...childOut.map((child) => child.fileName)],
+    bouquetsLine: bouquetRefLine(fileName),
     serviceType: service.type,
     player: service.short,
   };
+}
+
+/** Our season files on the receiver that this bouquet no longer has (seasons removed from the playlist). */
+export function staleChildFiles(names, bouquet) {
+  const base = bouquetFileBase(bouquet.name);
+  const prefix = `userbouquet.${base}.`;
+  const keep = new Set(bouquet.fileNames || [bouquet.fileName]);
+  return [...names].filter((candidate) => candidate.startsWith(prefix) && candidate.endsWith('.tv') && candidate !== bouquet.fileName && !keep.has(candidate));
 }
 
 /**
@@ -545,7 +628,12 @@ export function createFtpFileTransport(cfg = getConfig().enigma2, { runCommand =
     }
   }
 
-  return { via: 'ftp', list, read, writeAtomic };
+  function remove(name) {
+    const fileName = safeRemoteFileName(name);
+    quote([`DELE ${ftpCommandPath(cfg, fileName)}`], `deleting ${fileName}`);
+  }
+
+  return { via: 'ftp', list, read, writeAtomic, remove };
 }
 
 function createMountedFileTransport(rootDir) {
@@ -567,6 +655,9 @@ function createMountedFileTransport(rootDir) {
       } finally {
         fs.rmSync(temporary, { force: true });
       }
+    },
+    remove(name) {
+      fs.rmSync(path.join(directory, safeRemoteFileName(name)), { force: true });
     },
   };
 }
@@ -599,12 +690,12 @@ function openReceiverFileTransport(cfg, injected = null) {
 export async function pushBouquet(entries, { name = null, dryRun = false } = {}, { fileTransport = null } = {}) {
   const cfg = getConfig().enigma2;
   const bouquetName = name || cfg.bouquetName;
-  const bouquet = buildBouquet({ name: bouquetName, serviceType: cfg.serviceType, entries });
+  const bouquet = buildBouquet({ name: bouquetName, serviceType: cfg.serviceType, entries, layout: cfg.seriesLayout });
   // The service type is the player the box will use, so it belongs in the line
   // that says a bouquet went out: a zap to a black screen is answered by
   // reading which player these entries were written for.
   log.info('enigma2', `preparing bouquet "${bouquetName}"`, {
-    entries: bouquet.entries, file: bouquet.fileName, dryRun,
+    entries: bouquet.entries, file: bouquet.fileName, seasons: bouquet.children.length, layout: bouquet.layout, dryRun,
     serviceType: bouquet.serviceType, player: bouquet.player,
   });
   if (Number(cfg.serviceType) !== bouquet.serviceType) {
@@ -645,10 +736,22 @@ export async function pushBouquet(entries, { name = null, dryRun = false } = {},
       log.warn('enigma2', 'receiver has no bouquets.tv; creating it without a backup');
     }
 
-    // The index never points to a bouquet file that has not been fully staged.
+    // Season bouquets first (the main file references them), then the main
+    // file: the index never points to a bouquet file that has not been fully
+    // staged, and the main file never to a season file that is not there yet.
+    for (const child of bouquet.children) {
+      transport.writeAtomic(child.fileName, child.text);
+      log.info('enigma2', `uploaded ${child.fileName}`, { via: transportName, episodes: child.entries });
+    }
     transport.writeAtomic(bouquet.fileName, bouquet.text);
     bouquetUploaded = true;
-    log.info('enigma2', `uploaded ${bouquet.fileName}`, { via: transportName, bytes: Buffer.byteLength(bouquet.text) });
+    log.info('enigma2', `uploaded ${bouquet.fileName}`, { via: transportName, bytes: Buffer.byteLength(bouquet.text), seasons: bouquet.children.length });
+    // Season files of an earlier push that this list no longer has.
+    for (const stale of staleChildFiles(opened.names, bouquet)) {
+      if (typeof transport.remove !== 'function') { log.warn('enigma2', `${stale} is no longer used but this transport cannot delete it`); continue; }
+      try { transport.remove(stale); log.info('enigma2', `removed ${stale} (season no longer in the playlist)`, { via: transportName }); }
+      catch (err) { log.warn('enigma2', `could not remove ${stale}`, { error: String(err?.message || err) }); }
+    }
 
     const patched = patchBouquetsTv(bouquetsTv || '', bouquet.fileName);
     if (patched.changed) {
@@ -685,10 +788,11 @@ export async function pushBouquet(entries, { name = null, dryRun = false } = {},
     const services = await webifGet(`/web/getservices?sRef=${encodeURIComponent(bouquetsLineRef(bouquet.fileName))}`);
     const count = (services.match(/<e2service>/g) || []).length;
     verified = count;
-    if (count < bouquet.entries) {
-      log.warn('enigma2', `receiver reports ${count} of ${bouquet.entries} entries — duplicate service refs or a reload in progress`);
+    const expected = bouquet.topLevel ?? bouquet.entries;
+    if (count < expected) {
+      log.warn('enigma2', `receiver reports ${count} of ${expected} entries — duplicate service refs or a reload in progress`);
     } else {
-      log.info('enigma2', `verified ${count} entries on the receiver`);
+      log.info('enigma2', `verified ${count} entries on the receiver`, bouquet.children.length ? { seasonFolders: bouquet.children.length, episodes: bouquet.entries - (expected - bouquet.children.length) } : {});
     }
   } catch (err) {
     log.warn('enigma2', 'could not verify the bouquet with getservices', { error: String(err?.message || err) });
@@ -713,7 +817,7 @@ function bouquetsLineRef(fileName) {
 /** Build a bouquet preview without touching the box (used by the UI). */
 export function previewBouquet(entries, { name = null } = {}) {
   const cfg = getConfig().enigma2;
-  const bouquet = buildBouquet({ name: name || cfg.bouquetName, serviceType: cfg.serviceType, entries });
+  const bouquet = buildBouquet({ name: name || cfg.bouquetName, serviceType: cfg.serviceType, entries, layout: cfg.seriesLayout });
   const service = describeEnigma2ServiceType(bouquet.serviceType);
   return {
     ...bouquet,

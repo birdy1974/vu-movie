@@ -24,9 +24,10 @@ export function epgIdentity(ref) {
 /** A different bouquet with the same EPG identity would receive our plot too. */
 export function assertNoExternalEpgCollisions(items, bouquet, receiver) {
   const own = new Map(items.map((item) => [epgIdentity(item.ref), item]));
+  const ours = new Set(bouquet.fileNames || [bouquet.fileName]);
   const names = receiver.list();
   for (const name of names) {
-    if (!/^userbouquet\.[A-Za-z0-9._-]+\.(?:tv|radio)$/.test(name) || name === bouquet.fileName) continue;
+    if (!/^userbouquet\.[A-Za-z0-9._-]+\.(?:tv|radio)$/.test(name) || ours.has(name)) continue;
     const text = receiver.read(name, names);
     for (const line of String(text || '').split(/\r?\n/)) {
       if (!line.startsWith('#SERVICE ')) continue;
@@ -114,7 +115,7 @@ export function pushPlaylistEpg(entries, bouquet, cfg, { transportFor = ftpFor, 
   }
   epg.writeAtomic('vumovie.channels.xml', buildChannels(items));
   epg.writeAtomic('vumovie.sources.xml', buildSource());
-  epg.writeAtomic('vumovie.json', JSON.stringify({ version: 1, requestId, bouquetFile: bouquet.fileName, items }));
+  epg.writeAtomic('vumovie.json', JSON.stringify({ version: 1, requestId, bouquetFile: bouquet.fileName, bouquetFiles: bouquet.fileNames || [bouquet.fileName], items }));
   epg.writeAtomic('vumovie.xml', buildXmltv(items, now));
   // Commit marker last: the helper must never import a partially published set.
   epg.writeAtomic('vumovie.request.json', JSON.stringify({ id: requestId, at: now }));
