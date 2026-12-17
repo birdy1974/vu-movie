@@ -155,3 +155,43 @@ test('failed checks do not resolve when auto-repair is disabled', async () => {
   assert.equal(outcome.result.state, 'dead');
   assert.equal(searches, 0);
 });
+
+test('a repair keeps the resolution the item had, else takes Full HD — never simply the highest', async () => {
+  const offer = (height) => ({ url: `https://cdn.example/fresh-${height}.m3u8`, sourceId: 'cinejoy', kind: 'hls', height, quality: `${height}p` });
+  const proberAllGood = async (candidates) => candidates.map((candidate) => (String(candidate.url).includes('dead.example')
+    ? { ...candidate, ok: false, error: 'probe failed (expired token)' }
+    : { ...candidate, ok: true, probeMs: 20, probe: { ...probe, video: { ...probe.video, height: candidate.height, width: Math.round(candidate.height * 16 / 9) } } }));
+  const search = async () => [{ title: 'The Matrix (1999)', year: 1999, kind: 'movie', sourceId: 'cinejoy', url: 'https://cinejoy.pk/watch/matrix' }];
+
+  // The item had no known resolution → Full HD, although 4K is offered first.
+  const plain = await makeStream('prefer-fhd');
+  const fhd = await recovery.ensureStreamReady(plain, {
+    forceCheck: true, reason: 'test', prober: proberAllGood, searchSource: search,
+    searchAll: async () => [],
+    resolveTarget: async () => ({ candidates: [offer(2160), offer(1080), offer(720)] }),
+  });
+  assert.equal(fhd.ok, true);
+  assert.equal(fhd.stream.upstream.url, 'https://cdn.example/fresh-1080.m3u8');
+
+  // The item was 720p by choice → the repair stays at 720p.
+  const sd = await store.createStream({
+    id: 'keep-720', token: 'stable-token-keep-720', title: 'The Matrix', year: 1999, kind: 'movie', sourceId: 'cinejoy',
+    candidate: { url: 'https://dead.example/keep-720.m3u8', sourceId: 'cinejoy', kind: 'hls', height: 720, quality: '720p' },
+  });
+  const kept = await recovery.ensureStreamReady(sd, {
+    forceCheck: true, reason: 'test', prober: proberAllGood, searchSource: search,
+    searchAll: async () => [],
+    resolveTarget: async () => ({ candidates: [offer(2160), offer(1080), offer(720)] }),
+  });
+  assert.equal(kept.ok, true);
+  assert.equal(kept.stream.upstream.url, 'https://cdn.example/fresh-720.m3u8');
+
+  // Only 4K and 480p left → 480p (lower before higher).
+  const low = await makeStream('prefer-lower');
+  const lower = await recovery.ensureStreamReady(low, {
+    forceCheck: true, reason: 'test', prober: proberAllGood, searchSource: search,
+    searchAll: async () => [],
+    resolveTarget: async () => ({ candidates: [offer(2160), offer(480)] }),
+  });
+  assert.equal(lower.stream.upstream.url, 'https://cdn.example/fresh-480.m3u8');
+});

@@ -120,11 +120,15 @@ async function resolveFromResults(stream, results, {
         concurrency: 2,
         signal,
       });
-      const playable = (candidates || []).find((candidate) => candidate.ok === true && candidate.unverified !== true);
+      // Keep the resolution the item had (the user's choice) when the provider
+      // still offers it; otherwise Full HD first, lower before higher — never
+      // "the highest there is" just because a repair happened.
+      const preferHeight = Number(stream.upstream?.height) || Number(stream.upstream?.probe?.video?.height) || registry.heightFromQuality(stream.upstream?.quality) || registry.PREFERRED_HEIGHT;
+      const playable = registry.preferredCandidate((candidates || []).filter((candidate) => candidate.ok === true && candidate.unverified !== true), { preferHeight });
       if (playable) return { candidate: { ...playable, sourceId: playable.sourceId || result.sourceId }, result, verified: true };
       // If ffprobe is explicitly disabled/unavailable, still let a fresh resolve
       // replace an expired URL. The playback caller will be told it is unverified.
-      const unverified = (candidates || []).find((candidate) => candidate.ok !== false && candidate.unverified === true);
+      const unverified = registry.preferredCandidate((candidates || []).filter((candidate) => candidate.ok !== false && candidate.unverified === true), { preferHeight });
       if (unverified) return { candidate: { ...unverified, sourceId: unverified.sourceId || result.sourceId }, result, verified: false };
     } catch (error) {
       if (signal?.aborted || error?.name === 'AbortError') throw error;

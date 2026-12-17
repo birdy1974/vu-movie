@@ -687,3 +687,14 @@ test('a selected season resolves every episode in the background, and "+ add sea
   await app.run('state.series.loader || Promise.resolve()');
   assert.equal(resolved.length, before, 'loaded episodes are not resolved again');
 });
+
+test('the quality matrix lists an episode in every row it has a format for', () => {
+  const app = loadApp();
+  const rows = JSON.parse(app.run(`JSON.stringify(seriesMatrixRows([
+    { season: 1, episode: 1, candidates: [{ url: 'a', quality: '2160p', ok: true }, { url: 'b', quality: '1080p', ok: true }, { url: 'c', quality: '480p', ok: true }] },
+    { season: 1, episode: 2, candidates: [{ url: 'd', quality: '2160p', ok: true }, { url: 'e', quality: '1080p', ok: true }] },
+    { season: 1, episode: 3, candidates: [{ url: 'f', quality: '1080p', ok: true }] },
+  ]))`));
+  const byQuality = Object.fromEntries(rows.map((row) => [row.quality, row.episodes.map((ep) => ep.episode)]));
+  assert.deepEqual(byQuality, { '2160p': [1, 2], '1080p': [1, 2, 3], '480p': [1] });
+});

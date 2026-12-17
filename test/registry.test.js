@@ -8,7 +8,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { resolveTarget, listSources, matchSourceByUrl, getSource } from '../src/scrapers/registry.js';
-import { probeCandidates, rankCandidates, candidateKey, dedupeCandidates, headerOnlyReason, MIN_MOVIE_BYTES, manifestDurationSec } from '../src/scrapers/registry.js';
+import { preferredCandidate, probeCandidates, rankCandidates, candidateKey, dedupeCandidates, headerOnlyReason, MIN_MOVIE_BYTES, manifestDurationSec } from '../src/scrapers/registry.js';
 import http from 'node:http';
 
 test('the built-in catalog includes the requested URLs and keeps unverified Flixer domains separate', () => {
@@ -191,3 +191,17 @@ test('the length is read from the manifest a candidate points at, over local HTT
   }
 });
 
+
+test('preferredCandidate: Full HD first, then the closest below, a higher one only as a last resort', () => {
+  const c = (height, extra = {}) => ({ url: `https://cdn/${height}`, height, ok: true, ...extra });
+  assert.equal(preferredCandidate([c(2160), c(1080), c(720)]).height, 1080, 'never 4K when 1080p exists');
+  assert.equal(preferredCandidate([c(2160), c(720), c(480)]).height, 720, 'no 1080p → the highest below it');
+  assert.equal(preferredCandidate([c(2160), c(1440)]).height, 1440, 'only higher → the closest to 1080p');
+  assert.equal(preferredCandidate([{ url: 'q', quality: '2160p', ok: true }, { url: 'r', quality: '1080p', ok: true }]).quality, '1080p', 'height read from the quality label');
+  assert.equal(preferredCandidate([{ url: 'p', probe: { video: { height: 1080 } }, ok: true }, c(2160)]).url, 'p', 'height read from the probe');
+  assert.equal(preferredCandidate([c(1080, { probe: { video: { bitrate: 2000 } } }), c(1080, { url: 'hi', probe: { video: { bitrate: 8000 } } })]).url, 'hi', 'same height → higher bitrate');
+  assert.equal(preferredCandidate([{ url: 'auto', ok: true }, c(720)]).height, 720, 'unknown resolution after a known one');
+  assert.equal(preferredCandidate([c(2160), c(1080), c(720)], { preferHeight: 720 }).height, 720, 'another target (the resolution the item already had)');
+  assert.equal(preferredCandidate([c(2160), c(1080)], { preferHeight: 720 }).height, 1080, 'target missing → the closest above when nothing below');
+  assert.equal(preferredCandidate([]), null);
+});
