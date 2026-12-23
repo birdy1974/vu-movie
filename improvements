@@ -1,3 +1,14 @@
+2026-12-23:
+- split series en movies from enigma2 bouquets
+- for series make schedule to check for new seasons, episodes
+- sort episodes with oldest on top in enigma2 bouquet
+- for main series entry in bouquet use epg to show: status of season (complet, how many episodes, how many seasons, if the series continues or is ended
+- if episode is watch (> 75%) remove from playlist (and bouquet)
+- if the complete season is watched, check if there is a next season, if so load the next season in the playlist (and enigma2 bouquet)
+- if the complete season is watched, check if it was the last season and the series does not continue anymore (ended), if so send a message to the enigma2 box so the user knows
+- 
+
+
 2026-12-14:
 - keep history of movies that are deleted from the playlist. advise if the application can detect if the movie is actually been watched (e.g. by seeing how long the movie played; more then 75% played --> movie is seen)
 - remove movie that are already in the playlist (or were deleted from the playlist) from search results and Discover titles (Trending now, Top 10, For you)
