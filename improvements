@@ -6,6 +6,7 @@
 - if episode is watch (> 75%) remove from playlist (and bouquet)
 - if the complete season is watched, check if there is a next season, if so load the next season in the playlist (and enigma2 bouquet)
 - if the complete season is watched, check if it was the last season and the series does not continue anymore (ended), if so send a message to the enigma2 box so the user knows
+- the search results of a series with multiple seasons is not readable. make the pane scrollable if you need more space
 
 
 
