@@ -6,7 +6,8 @@
 - if episode is watch (> 75%) remove from playlist (and bouquet)
 - if the complete season is watched, check if there is a next season, if so load the next season in the playlist (and enigma2 bouquet)
 - if the complete season is watched, check if it was the last season and the series does not continue anymore (ended), if so send a message to the enigma2 box so the user knows
-- 
+- new movies and series that are added to watcharr as planned, should aslo be added automatically to vu-movie. 15 minutes sync time is acceptable
+
 
 
 2026-12-14:
