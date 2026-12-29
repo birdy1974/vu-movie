@@ -199,7 +199,7 @@ test('VAAPI transcoding matches the requested MPEG-TS command shape', () => {
   assert.equal(args[args.indexOf('-ac') + 1], '6');
   assert.equal(args[args.indexOf('-ar') + 1], '48000');
   assert.equal(args[args.indexOf('-map') + 1], '0:v:0');
-  assert.equal(args[args.indexOf('-map', args.indexOf('-map') + 1) + 1], '0:a:0?');
+  assert.equal(args[args.indexOf('-map', args.indexOf('-map') + 1) + 1], '0:a?');
   assert.equal(args[args.indexOf('-map', args.indexOf('-map', args.indexOf('-map') + 1) + 1) + 1], '0:s?');
   assert.ok(!args.includes('-sn'));
   assert.equal(args[args.indexOf('-c:s') + 1], 'dvbsub');
@@ -319,7 +319,7 @@ test('a Matroska soft mux maps the sidecar first when the source subtitle count 
   assert.equal(args[secondInput + 1], subtitlePath, 'the sidecar is a second input');
   const maps = [];
   for (let i = 0; i < args.length; i += 1) if (args[i] === '-map') maps.push(args[i + 1]);
-  assert.deepEqual(maps, ['0:v:0', '0:a:0?', '1:s:0?', '0:s?'], 'sidecar before the source tracks');
+  assert.deepEqual(maps, ['0:v:0', '0:a?', '1:s:0?', '0:s?'], 'sidecar before the source tracks');
   assert.ok(args.includes('-disposition:s:0'), 'the track is flagged default for exteplayer3/Enigma2');
   assert.equal(args[args.indexOf('-disposition:s:0') + 1], 'default');
   assert.equal(args[args.indexOf('-metadata:s:s:0') + 1], 'language=nld');
@@ -350,7 +350,7 @@ test('a Matroska soft mux maps the sidecar after the source subtitle tracks and 
   });
   const maps = [];
   for (let i = 0; i < args.length; i += 1) if (args[i] === '-map') maps.push(args[i + 1]);
-  assert.deepEqual(maps, ['0:v:0', '0:a:0?', '0:s?', '1:s:0?'], 'the sidecar is mapped after the source tracks');
+  assert.deepEqual(maps, ['0:v:0', '0:a?', '0:s?', '1:s:0?'], 'the sidecar is mapped after the source tracks');
   assert.equal(args[args.indexOf('-c:s') + 1], 'copy');
   assert.equal(args[args.indexOf('-c:s:0') + 1], 'srt', 'the mov_text track is re-encoded at position 0');
   assert.ok(!args.includes('-c:s:1'), 'the subrip track stays on copy at position 1');
@@ -447,7 +447,7 @@ test('matroska re-encodes the mov_text tracks a blanket copy cannot carry', () =
   });
   const maps = [];
   for (let i = 0; i < withSidecar.length; i += 1) if (withSidecar[i] === '-map') maps.push(withSidecar[i + 1]);
-  assert.deepEqual(maps, ['0:v:0', '0:a:0?', '0:s?', '1:s:0?'], 'the sidecar is mapped after the source tracks');
+  assert.deepEqual(maps, ['0:v:0', '0:a?', '0:s?', '1:s:0?'], 'the sidecar is mapped after the source tracks');
   assert.equal(withSidecar[withSidecar.indexOf('-c:s') + 1], 'copy');
   assert.equal(withSidecar[withSidecar.indexOf('-c:s:0') + 1], 'srt', 'the mov_text track keeps position 0');
   assert.ok(!withSidecar.includes('-c:s:1'), 'the PGS track stays on copy at position 1');
@@ -613,7 +613,7 @@ test('a template without -map rows keeps video and audio when the sidecar is mux
 
   const maps = [];
   for (let i = 0; i < args.length; i += 1) if (args[i] === '-map') maps.push(args[i + 1]);
-  assert.deepEqual(maps, ['0:v:0', '0:a:0?', '1:s:0?'], 'the source keeps its video and audio next to the sidecar');
+  assert.deepEqual(maps, ['0:v:0', '0:a?', '1:s:0?'], 'the source keeps its video and audio next to the sidecar');
   const inputIndex = args.indexOf('-i');
   assert.equal(args[inputIndex + 2], '-i');
   assert.equal(args[inputIndex + 3], subtitlePath, 'the sidecar is still the second input');

@@ -1281,7 +1281,7 @@ export function buildFfmpegTemplateArgs({ template, source, profile = {}, mode =
       sidecarMapped = true;
       if (!mapsOwnStreams) {
         args.splice(urlTokenIndex + 1, 0, '-i', String(sidecarSubtitlePath),
-          '-map', '0:v:0', '-map', '0:a:0?', '-map', '1:s:0?');
+          '-map', '0:v:0', '-map', '0:a?', '-map', '1:s:0?');
       } else {
         args.splice(urlTokenIndex + 1, 0, '-i', String(sidecarSubtitlePath));
         if (sidecarAfterSources) {
@@ -1861,7 +1861,9 @@ export function buildFfmpegArgs({ source, profile, hw = {}, mode = 'live', outpu
   if (filterString) args.push('-vf', filterString);
 
   // --- stream mapping ---
-  args.push('-map', '0:v:0', '-map', '0:a:0?');
+  // `0:a?` maps every audio track (not just the first), so a title with
+  // multiple audio streams keeps all of them; the `?` keeps it optional.
+  args.push('-map', '0:v:0', '-map', '0:a?');
   // A text sidecar only fits a container that can hold text tracks. MPEG-TS/HLS
   // need bitmap (DVB) subtitles, and ffmpeg refuses to convert text to bitmap
   // ("Subtitle encoding currently only possible from text to text or bitmap to

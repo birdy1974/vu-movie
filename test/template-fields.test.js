@@ -112,7 +112,7 @@ test('template fields: schema, build/parse round trip, persistence and disabled 
   const rebuilt = await requestJson(base, '/ffmpeg/templates/build', {
     method: 'POST', body: { options: parsed.json.options, container: 'hls' },
   });
-  assert.equal(rebuilt.json.command, 'ffmpeg -hide_banner -nostdin -loglevel warning -i <url> -vf scale=w=640:h=360,format=yuv420p,setsar=1 -map 0:v:0 -map 0:a:0? -dn -sn -c:v libx264 -c:a aac -b:a 128k -hls_time 2 -hls_init_time 1 -hls_list_size 10 -hls_flags delete_segments+omit_endlist+independent_segments -max_muxing_queue_size 1024 -f hls <output>');
+  assert.equal(rebuilt.json.command, 'ffmpeg -hide_banner -nostdin -loglevel warning -i <url> -vf scale=w=640:h=360,format=yuv420p,setsar=1 -map 0:v:0 -map 0:a? -dn -sn -c:v libx264 -c:a aac -b:a 128k -hls_time 2 -hls_init_time 1 -hls_list_size 10 -hls_flags delete_segments+omit_endlist+independent_segments -max_muxing_queue_size 1024 -f hls <output>');
 
   /* --- saving: the fields are authoritative, the command is rendered ----- */
   const saved = await requestJson(base, '/ffmpeg/templates', {
