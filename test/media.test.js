@@ -623,6 +623,56 @@ test('a template without -map rows keeps video and audio when the sidecar is mux
   assert.deepEqual(subtitleSessionNotes(profile, 'matroska', args), [], 'the subtitle really is in the output');
 });
 
+test('a template that maps video but forgets audio gets audio back', (t) => {
+  // The classic "no sound" report: a hand-written template maps the video
+  // (and possibly a subtitle) but never `-map 0:a?`, so the muxed output has
+  // video + subtitle and silence. The guided builder always maps audio, so the
+  // template path must do the same when the operator has not opted out.
+  const template = 'ffmpeg -i <url> -map 0:v:0 -c:v copy -c:a copy -f matroska <output>';
+  const args = buildFfmpegTemplateArgs({
+    template, source: { url: 'https://cdn/movie.mp4', kind: 'file' },
+    profile: { container: 'matroska' }, mode: 'live',
+    output: { container: 'matroska', target: 'pipe:1' },
+  });
+  const maps = [];
+  for (let i = 0; i < args.length; i += 1) if (args[i] === '-map') maps.push(args[i + 1]);
+  assert.ok(maps.includes('0:a?'), 'audio is mapped automatically when the template omits it');
+});
+
+test('a template that already maps audio is not given a second audio map', (t) => {
+  const template = 'ffmpeg -i <url> -map 0:v:0 -map 0:a:0? -c copy -f matroska <output>';
+  const args = buildFfmpegTemplateArgs({
+    template, source: { url: 'https://cdn/movie.mp4', kind: 'file' },
+    profile: { container: 'matroska' }, mode: 'live',
+    output: { container: 'matroska', target: 'pipe:1' },
+  });
+  const maps = [];
+  for (let i = 0; i < args.length; i += 1) if (args[i] === '-map') maps.push(args[i + 1]);
+  assert.deepEqual(maps, ['0:v:0', '0:a:0?'], 'the template’s own audio map is left untouched');
+});
+
+test('a whole-input map or an explicit -an opt-out keeps the template as written', (t) => {
+  const whole = 'ffmpeg -i <url> -map 0 -c copy -f matroska <output>';
+  const wholeArgs = buildFfmpegTemplateArgs({
+    template: whole, source: { url: 'https://cdn/movie.mp4', kind: 'file' },
+    profile: { container: 'matroska' }, mode: 'live',
+    output: { container: 'matroska', target: 'pipe:1' },
+  });
+  const wholeMaps = [];
+  for (let i = 0; i < wholeArgs.length; i += 1) if (wholeArgs[i] === '-map') wholeMaps.push(wholeArgs[i + 1]);
+  assert.deepEqual(wholeMaps, ['0'], 'a `-map 0` is assumed to already carry audio');
+
+  const an = 'ffmpeg -i <url> -map 0:v:0 -an -c copy -f matroska <output>';
+  const anArgs = buildFfmpegTemplateArgs({
+    template: an, source: { url: 'https://cdn/movie.mp4', kind: 'file' },
+    profile: { container: 'matroska' }, mode: 'live',
+    output: { container: 'matroska', target: 'pipe:1' },
+  });
+  const anMaps = [];
+  for (let i = 0; i < anArgs.length; i += 1) if (anArgs[i] === '-map') anMaps.push(anArgs[i + 1]);
+  assert.deepEqual(anMaps, ['0:v:0'], 'an explicit -an is honoured — no audio is forced in');
+});
+
 test('a text sidecar is never encoded to the template’s bitmap subtitle codec', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vu-movie-template-dvbsub-test-'));
   const subtitlePath = path.join(dir, 'movie.nl.srt');
