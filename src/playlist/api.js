@@ -37,6 +37,8 @@ import { readPlaylistEpgStatus } from '../enigma2/epg.js';
 import { publishPlaylist, bouquetEntries } from './publish.js';
 import * as autopush from './autopush.js';
 import * as autoremove from './autoremove.js';
+import * as seriesSchedule from './series-scheduler.js';
+import * as seasonProgress from './season-progress.js';
 import { publicPosterUrl } from '../http/poster-proxy.js';
 import { OUTPUT_LABELS, OUTPUT_TYPES, requestAbortSignal } from '../http/api.js';
 import * as playlist from './index.js';
@@ -762,16 +764,30 @@ router.get('/m3u', wrap(async (req, res) => {
 /** Re-exported for the tests and older callers; the implementation lives in ./publish.js. */
 export { serialPlaylistPush } from './publish.js';
 
-/** Enigma2 bouquet preview or push for the playlist (enabled items, in order). */
+/** Enigma2 bouquets preview or push for the playlist (enabled items, in order). */
 router.post('/enigma2', wrap(async (req, res) => {
   const baseUrl = baseUrlFrom(req);
   if (req.body?.action !== 'push') {
-    const built = await playlist.bouquet(baseUrl, { serviceType: Number(req.body?.serviceType) || null });
-    return res.json({ ok: true, mode: 'preview', warnings: built.warnings || [], bouquet: built, ...enigma2.previewBouquet(await bouquetEntries(baseUrl), { name: playlist.name() }) });
+    const built = await playlist.bouquets(baseUrl, { serviceType: Number(req.body?.serviceType) || null });
+    const preview = enigma2.previewBouquets(await bouquetEntries(baseUrl), {
+      movieName: getConfig().enigma2.bouquetName,
+      seriesName: getConfig().enigma2.seriesBouquetName,
+    });
+    return res.json({ ok: true, mode: 'preview', warnings: built.warnings || [], bouquet: built, ...preview });
   }
   const dryRun = Boolean(req.body?.dryRun);
   const { built, warnings, result, epg } = await publishPlaylist(baseUrl, { dryRun, serviceType: req.body?.serviceType, reason: 'button' });
   res.status(result.ok ? 200 : 502).json({ ok: result.ok, mode: 'push', warnings, bouquet: built, ...result, epg });
+}));
+
+/** The series schedule (Settings → Playlist): status, and a manual run. */
+router.get('/series-schedule', (req, res) => {
+  res.json({ ok: true, ...seriesSchedule.getStatus(), seasons: seasonProgress.status() });
+});
+
+router.post('/series-schedule/run', wrap(async (req, res) => {
+  const outcome = await seriesSchedule.runSeriesSchedule({ reason: 'manual' });
+  res.json({ ok: true, ...outcome, schedule: seriesSchedule.getStatus() });
 }));
 
 /** The automatic push (Settings → Enigma2 → Auto push): state, last result, pending. */

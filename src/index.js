@@ -28,6 +28,7 @@ import { loadSources } from './scrapers/registry.js';
 import { startPlaylistMaintenance, stopPlaylistMaintenance, startEphemeralSweep, stopEphemeralSweep } from './playlist/maintenance.js';
 import * as autopush from './playlist/autopush.js';
 import * as autoremove from './playlist/autoremove.js';
+import * as seriesSchedule from './playlist/series-scheduler.js';
 import * as watcharr from './integrations/watcharr.js';
 
 process.env.APP_VERSION = process.env.APP_VERSION || '1.0.0';
@@ -122,6 +123,7 @@ async function main() {
   startPlaylistMaintenance();
   if (autopush.start()) log.info('enigma2', 'automatic bouquet push enabled — the receiver follows every playlist change', { delaySec: autopush.settings().delaySec });
   if (autoremove.start()) log.info('playlist', 'watched items leave the playlist by themselves', { watchedPercent: autoremove.settings().watchedPercent, delaySec: autoremove.settings().delaySec });
+  if (seriesSchedule.start()) log.info('playlist', 'series schedule enabled — new seasons/episodes of the series in the playlist are added automatically', { intervalMinutes: seriesSchedule.settings().intervalMinutes });
   if (watcharr.start()) log.info('watcharr', 'two-way sync enabled', { url: watcharr.settings().url, everyMinutes: watcharr.settings().syncIntervalMinutes });
 
   // ---- graceful shutdown ----
@@ -146,6 +148,7 @@ async function main() {
     stopPlaylistMaintenance();
     autopush.stop();
     autoremove.stop();
+    seriesSchedule.stop();
     stopEphemeralSweep();
     watcharr.stop();
     const jobsCancelled = cancelAllJobs();

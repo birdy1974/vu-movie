@@ -250,8 +250,47 @@ export function generateXTrSignature({ method, url, body, timestampMs }) {
   return `${timestampMs}|2|${mac}`;
 }
 
-function signedHeaders({ method, url, body, token, identity }) {
+/**
+ * Per-request build tag, mirroring the reference client's `x-client-build`:
+ * `stamp = "<secs>" + "<ms:03d>" + "000" + "<rand>"`,
+ * `hash = md5(STOCK_CERT_SHA256 + "oneroom" + stamp)`, tag = `stamp.hash`.
+ * The tag is sent both as the `x-client-build` header and injected into the
+ * `x-client-info` JSON under the `X-Client-Build` key — the server checks it.
+ */
+const STOCK_CERT_SHA256 = '03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410';
+const BUILD_TAG_SALT = 'oneroom';
+const DEFAULT_VIEWER_ADDRESS = '0.0.0.0:443';
+/** Sticky viewer-address preference, mirroring the reference client's `prefer_withheld_viewer`. */
+let preferWithheldViewer = false;
+
+function buildTagStamp(tsMs, randPart) {
+  return `${Math.floor(tsMs / 1000)}${String(tsMs % 1000).padStart(3, '0')}000${randPart}`;
+}
+
+function buildTagForCert(tsMs, randPart, certSha256Hex) {
+  const stamp = buildTagStamp(tsMs, randPart);
+  const hash = md5(`${certSha256Hex}${BUILD_TAG_SALT}${stamp}`);
+  return `${stamp}.${hash}`;
+}
+
+export function generateXClientBuild(tsMs = Date.now()) {
+  return buildTagForCert(tsMs, Math.floor(Math.random() * 1000), STOCK_CERT_SHA256);
+}
+
+function clientInfoWithBuildTag(clientInfo, tag) {
+  try {
+    const value = JSON.parse(clientInfo);
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      value['X-Client-Build'] = tag;
+      return JSON.stringify(value);
+    }
+  } catch { /* not JSON: send the original string untouched */ }
+  return clientInfo;
+}
+
+function signedHeaders({ method, url, body, token, identity, viewerAddress = null }) {
   const ts = Date.now();
+  const buildTag = generateXClientBuild(ts);
   return {
     'User-Agent': identity.userAgent,
     Accept: 'application/json',
@@ -259,9 +298,11 @@ function signedHeaders({ method, url, body, token, identity }) {
     Connection: 'keep-alive',
     'x-client-token': generateXClientToken(ts),
     'x-tr-signature': generateXTrSignature({ method, url, body, timestampMs: ts }),
-    'x-client-info': identity.clientInfo,
+    'x-client-build': buildTag,
+    'x-client-info': clientInfoWithBuildTag(identity.clientInfo, buildTag),
     'x-client-status': '0',
     'x-forwarded-for': identity.spoofedIp,
+    ...(viewerAddress ? { 'cloudfront-viewer-address': viewerAddress } : {}),
     ...(token ? { Authorization: `Bearer ${token}` } : {}),
   };
 }
@@ -318,13 +359,13 @@ export function retryDelayMs(result) {
 
 /** Visitor-login variant that only treats a response with a token as authenticated success. */
 export async function loginWithHostFailover({ hosts = HOST_POOL, startIndex = 0, signal = null, requestHost, onFailure = null }) {
-  return requestHostPool({
+  return requestHostsWithViewer({
     hosts,
     startIndex,
     signal,
     onFailure,
-    requestHost: async (host, index, hop) => {
-      const response = await requestHost(host, index, hop);
+    requestHost: async (host, index, hop, viewerAddress) => {
+      const response = await requestHost(host, index, hop, viewerAddress);
       if (!response?.ok) return response || { ok: false, error: 'visitor-login returned no response' };
       const data = response.data?.data || response.data;
       const token = data?.token;
@@ -335,6 +376,53 @@ export async function loginWithHostFailover({ hosts = HOST_POOL, startIndex = 0,
       };
     },
   });
+}
+
+/**
+ * Sweep the host pool with the `cloudfront-viewer-address` header, mirroring the
+ * reference client's sticky `prefer_withheld_viewer`: try the current order
+ * first (`[None, Some(DEFAULT_VIEWER_ADDRESS)]` or the reverse once a 403 has
+ * shown the withheld address is the one that works), and on an all-host 403
+ * swap the order and re-sweep. The order that succeeds is remembered.
+ */
+async function requestHostsWithViewer({ hosts = HOST_POOL, startIndex = 0, signal = null, requestHost, onFailure = null }) {
+  const attempts = preferWithheldViewer ? [DEFAULT_VIEWER_ADDRESS, null] : [null, DEFAULT_VIEWER_ADDRESS];
+  let lastError = null;
+  let lastStatus = null;
+  for (const viewerAddress of attempts) {
+    // The pool returns `result: null` once every host has been tried, so the
+    // status of the sweep's final failure has to be captured from the
+    // per-host failure callback, not from the outcome.
+    let sweepStatus = null;
+    const sweepFailure = (info) => {
+      lastStatus = info?.result?.status ?? lastStatus;
+      sweepStatus = info?.result?.status ?? sweepStatus;
+      onFailure?.(info);
+    };
+    const outcome = await requestHostPool({
+      hosts,
+      startIndex,
+      signal,
+      onFailure: sweepFailure,
+      requestHost: (host, index, hop) => requestHost(host, index, hop, viewerAddress),
+    });
+    if (outcome.ok) {
+      const usedWithheld = viewerAddress !== null;
+      if (usedWithheld !== preferWithheldViewer) preferWithheldViewer = usedWithheld;
+      return outcome;
+    }
+    // Only a 403 means the viewer-address configuration is wrong — anything
+    // else (transport errors, 5xx, 429) is a host problem, not a header problem.
+    if (sweepStatus === 403) {
+      lastError = outcome.error;
+      continue;
+    }
+    return outcome;
+  }
+  return {
+    ok: false, result: null, index: null,
+    error: lastError || new Error(`MovieBox answered ${lastStatus || 403} on every host with both viewer-address configurations`),
+  };
 }
 
 /* ---------------- session handling ---------------- */
@@ -548,11 +636,11 @@ async function login({ signal = null, skipBrowserFallback = false } = {}) {
     hosts: pool,
     startIndex: hostIndex,
     signal,
-    requestHost: async (base) => {
+    requestHost: async (base, index, hop, viewerAddress) => {
       const url = `${base}${API_PREFIX}/user-api/visitor-login`;
-      return request(url, {
+      const res = await request(url, {
         method: 'POST', body,
-        headers: signedHeaders({ method: 'POST', url, body, identity: id }),
+        headers: signedHeaders({ method: 'POST', url, body, identity: id, viewerAddress }),
         timeoutMs: HOST_REQUEST_TIMEOUT_MS,
         retries: 0,
         json: true,
@@ -560,6 +648,14 @@ async function login({ signal = null, skipBrowserFallback = false } = {}) {
         useJar: false,
         signal,
       });
+      // Mirror the reference client (redirect policy `none`): a redirect means
+      // this host is not the right edge for the signed request — hop to the
+      // next host instead of following it (which would replay our signed
+      // headers to whatever the redirect points at).
+      if (res.status >= 300 && res.status < 400) {
+        return { ...res, ok: false, error: `host ${base} answered ${res.status} (redirect) — trying next host` };
+      }
+      return res;
     },
     onFailure: ({ host, hop, error, result }) => {
       lastError = errorText(error);
@@ -704,15 +800,15 @@ export async function apiRequest(pathAndQuery, {
   let sawHttpStatus = false;
   const failureKinds = new Map();
   const pool = getHostPool();
-  let outcome = await requestHostPool({
+  let outcome = await requestHostsWithViewer({
     hosts: pool,
     startIndex: hostIndex,
     signal,
-    requestHost: async (base) => {
+    requestHost: async (base, index, hop, viewerAddress) => {
       const url = `${base}${API_PREFIX}${pathAndQuery}`;
       const send = () => request(url, {
         method, body,
-        headers: signedHeaders({ method, url, body, token: authenticated ? session?.token : null, identity: id }),
+        headers: signedHeaders({ method, url, body, token: authenticated ? session?.token : null, identity: id, viewerAddress }),
         timeoutMs: HOST_REQUEST_TIMEOUT_MS,
         retries: 0,
         json: true,
@@ -721,6 +817,10 @@ export async function apiRequest(pathAndQuery, {
         signal,
       });
       let res = await send();
+      // Redirect = host failure, like the reference client's `redirect(Policy::none())`.
+      if (res.status >= 300 && res.status < 400) {
+        return { ...res, ok: false, error: `host ${base} answered ${res.status} (redirect) — trying next host` };
+      }
       if ([401, 403].includes(res.status) && authenticated && !reauthenticationAttempted) {
         reauthenticationAttempted = true;
         clearSession();
@@ -1605,6 +1705,11 @@ export function resetBackoff() {
   consecutiveFailures = 0;
   disabledUntil = 0;
   lastError = null;
+}
+
+/** Test/ops helper: forget the sticky viewer-address preference. */
+export function resetViewerPreference() {
+  preferWithheldViewer = false;
 }
 
 /**

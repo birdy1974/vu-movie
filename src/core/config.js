@@ -403,6 +403,13 @@ export const DEFAULTS = {
   metadata: {
     tmdbApiKey: process.env.TMDB_API_KEY || '',
     omdbApiKey: process.env.OMDB_API_KEY || '',
+    /**
+     * TVDB API key (https://thetvdb.com → account → API key). Lets the app
+     * answer "is this series still running?" — the season-completion message
+     * on the Enigma2 box and the "series continues / ended" part of the
+     * EPG season status are driven by TVDB's status field.
+     */
+    tvdbApiKey: process.env.TVDB_API_KEY || '',
     language: process.env.METADATA_LANGUAGE || 'en-US',
   },
   /**
@@ -434,6 +441,12 @@ export const DEFAULTS = {
     password: process.env.ENIGMA2_PASSWORD || '',
     /** Name of the bouquet folder on the box (no spaces!). */
     bouquetName: process.env.ENIGMA2_BOUQUET || 'vu-movie',
+    /**
+     * Name of the bouquet that carries the series (movies go to `bouquetName`,
+     * series to this one) — the two never share a bouquet file, so the box
+     * reads a clean "vu-movie (TV)" and "vu-series (TV)" folder. No spaces.
+     */
+    seriesBouquetName: process.env.ENIGMA2_SERIES_BOUQUET || 'vu-series',
     rootDir: process.env.ENIGMA2_ROOT || '/etc/enigma2',
     /**
      * The service type written into every bouquet entry, i.e. *which player on
@@ -500,6 +513,23 @@ export const DEFAULTS = {
     autoRemoveWatched: String(process.env.PLAYLIST_AUTO_REMOVE_WATCHED || 'true').toLowerCase() !== 'false',
     /** Grace period after the session ended before the item is removed (0–3600 s). */
     autoRemoveWatchedDelaySec: 60,
+    /**
+     * Series schedule (Settings → Playlist): periodically check every series
+     * in the Playlist for new seasons and new episodes and add them
+     * automatically, in the same quality as the series' existing episodes
+     * (playlist/series-scheduler.js). Off by default — a resolved episode
+     * costs a provider lookup and a probe.
+     */
+    seriesScheduleEnabled: String(process.env.PLAYLIST_SERIES_SCHEDULE || 'false').toLowerCase() !== 'false',
+    seriesScheduleIntervalMinutes: Number(process.env.PLAYLIST_SERIES_SCHEDULE_INTERVAL_MINUTES || 360),
+    /**
+     * Season progression: when a season's every episode is watched and the
+     * season leaves the Playlist, the next season is loaded automatically
+     * (same quality as before). When it was the last season of a series
+     * TVDB says has ended, a message is sent to the Enigma2 box
+     * (playlist/season-progress.js).
+     */
+    autoNextSeason: String(process.env.PLAYLIST_AUTO_NEXT_SEASON || 'true').toLowerCase() !== 'false',
     /** Periodically probe every playlist item and refresh broken upstreams. */
     autoCheckEnabled: String(process.env.PLAYLIST_AUTO_CHECK || 'true').toLowerCase() !== 'false',
     autoCheckIntervalMinutes: Number(process.env.PLAYLIST_CHECK_INTERVAL_MINUTES || 360),
@@ -685,6 +715,9 @@ function envOverrides() {
   if (process.env.PLAYLIST_AUTO_REPAIR) set('playlist.autoRepairEnabled', String(process.env.PLAYLIST_AUTO_REPAIR).toLowerCase() !== 'false');
   if (process.env.PLAYLIST_AUTO_REMOVE_WATCHED) set('playlist.autoRemoveWatched', String(process.env.PLAYLIST_AUTO_REMOVE_WATCHED).toLowerCase() !== 'false');
   if (process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC !== undefined && process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC.trim() !== '' && Number.isFinite(Number(process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC))) set('playlist.autoRemoveWatchedDelaySec', Number(process.env.PLAYLIST_AUTO_REMOVE_WATCHED_DELAY_SEC));
+  if (process.env.PLAYLIST_SERIES_SCHEDULE) set('playlist.seriesScheduleEnabled', String(process.env.PLAYLIST_SERIES_SCHEDULE).toLowerCase() !== 'false');
+  if (process.env.PLAYLIST_SERIES_SCHEDULE_INTERVAL_MINUTES !== undefined && process.env.PLAYLIST_SERIES_SCHEDULE_INTERVAL_MINUTES.trim() !== '' && Number.isFinite(Number(process.env.PLAYLIST_SERIES_SCHEDULE_INTERVAL_MINUTES))) set('playlist.seriesScheduleIntervalMinutes', Number(process.env.PLAYLIST_SERIES_SCHEDULE_INTERVAL_MINUTES));
+  if (process.env.PLAYLIST_AUTO_NEXT_SEASON) set('playlist.autoNextSeason', String(process.env.PLAYLIST_AUTO_NEXT_SEASON).toLowerCase() !== 'false');
   if (process.env.PLAYLIST_PREWARM) set('playlist.prewarmEnabled', String(process.env.PLAYLIST_PREWARM).toLowerCase() !== 'false');
   if (process.env.PLAYLIST_PREWARM_TRUST_MINUTES !== undefined && process.env.PLAYLIST_PREWARM_TRUST_MINUTES.trim() !== '' && Number.isFinite(Number(process.env.PLAYLIST_PREWARM_TRUST_MINUTES))) set('playlist.prewarmTrustMinutes', Number(process.env.PLAYLIST_PREWARM_TRUST_MINUTES));
   // Environment wins over a value saved from Settings, like PORT. Blank and
@@ -718,6 +751,7 @@ function envOverrides() {
   if (process.env.ENIGMA2_USER) set('enigma2.username', process.env.ENIGMA2_USER);
   if (process.env.ENIGMA2_PASSWORD) set('enigma2.password', process.env.ENIGMA2_PASSWORD);
   if (process.env.ENIGMA2_BOUQUET) set('enigma2.bouquetName', process.env.ENIGMA2_BOUQUET);
+  if (process.env.ENIGMA2_SERIES_BOUQUET) set('enigma2.seriesBouquetName', process.env.ENIGMA2_SERIES_BOUQUET);
   // Read in DEFAULTS too, but that only applies when the file says nothing:
   // without this line a service type saved from Settings outranked the
   // documented ENIGMA2_SERVICE_TYPE, unlike every other receiver option here.

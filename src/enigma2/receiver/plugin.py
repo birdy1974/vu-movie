@@ -18,6 +18,11 @@ DATA = os.path.join(DIR, 'vumovie.json')
 STATUS = '/tmp/vumovie-epg.status.json'
 XML = os.path.join(DIR, 'vumovie.xml')
 SOURCES = os.path.join(DIR, 'vumovie.sources.xml')
+# A message vu-movie sends to the box (a watched series that ended): the
+# sender writes vumovie-message.json, this plugin opens a MessageBox and
+# acknowledges it so the same message is never shown twice.
+MESSAGE = os.path.join(DIR, 'vumovie-message.json')
+MESSAGE_ACK = os.path.join(DIR, 'vumovie-message.ack')
 BOUQUET_DIR = '/etc/enigma2'
 
 
@@ -105,18 +110,26 @@ def validate_bouquets(data):
 
 
 class Bridge(object):
-    def __init__(self):
+    def __init__(self, session=None):
+        self.session = session
         self.active = None
         self.completed = None
         self.day = None
         self.completed_day = None
         self.active_started = 0
         self.last_error = None
+        self.last_message_id = None
         try:
             old = read_json(STATUS)
             if old.get('state') in ('finished', 'error') and old.get('importDay') is not None:
                 self.completed = old.get('requestId')
                 self.completed_day = old.get('importDay')
+        except Exception:
+            pass
+        # A message already acknowledged before the last restart is not shown again.
+        try:
+            with io.open(MESSAGE_ACK, 'r', encoding='utf-8') as handle:
+                self.last_message_id = json.load(handle).get('id')
         except Exception:
             pass
         self.timer = eTimer()
@@ -126,6 +139,39 @@ class Bridge(object):
             self.timer.timeout.get().append(self.tick)
         self.timer.start(5000, False)
         self.tick()
+
+    def show_message(self, text):
+        # MessageBox needs the GUI session; without one (a headless restart)
+        # the message is acknowledged anyway, so it is not re-queued forever.
+        if self.session is None:
+            return False
+        from Screens.MessageBox import MessageBox
+        self.session.open(MessageBox, text, MessageBox.TYPE_INFO, timeout=20)
+        return True
+
+    def check_message(self):
+        if not os.path.exists(MESSAGE):
+            return
+        try:
+            message = read_json(MESSAGE)
+        except Exception:
+            return
+        message_id = message.get('id')
+        if not message_id or message_id == self.last_message_id:
+            return
+        text = str(message.get('text') or '').strip()
+        title = str(message.get('title') or '').strip()
+        if not text:
+            return
+        shown = False
+        try:
+            shown = self.show_message(('%s\n\n%s' % (title, text)) if title else text)
+        except Exception as error:
+            print('[vu-movie EPG] could not show the message: %s' % error)
+        # Acknowledge whether or not the box could show it, so a retry does
+        # not re-queue the same message.
+        self.last_message_id = message_id
+        atomic_write(MESSAGE_ACK, json.dumps({'id': message_id, 'at': int(time.time()), 'shown': shown}))
 
     def report(self, request_id, state, message, count=None):
         result = {'requestId': request_id, 'state': state, 'message': message, 'heartbeat': int(time.time() * 1000)}
@@ -149,6 +195,12 @@ class Bridge(object):
                 self.report(request.get('id', ''), 'error', str(error))
             except Exception:
                 pass
+        # Messages are independent of the EPG import: a failure here must not
+        # stop the import loop, so they are checked separately.
+        try:
+            self.check_message()
+        except Exception as error:
+            print('[vu-movie EPG] message check failed: %s' % error)
 
     def run(self):
         if not os.path.exists(REQUEST):
@@ -221,7 +273,9 @@ bridge = None
 def autostart(reason, **kwargs):
     global bridge
     if reason == 0 and bridge is None:
-        bridge = Bridge()
+        # OpenWebif passes the GUI session with the autostart call; it is what
+        # the MessageBox needs to appear on screen.
+        bridge = Bridge(kwargs.get('session'))
     elif reason != 0 and bridge is not None:
         bridge.timer.stop()
         bridge = None

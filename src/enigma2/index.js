@@ -160,7 +160,11 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
   const marker = (target, label) => { target.lines.push(...markerLines(label)); markers += 1; };
   const movieLabel = (entry) => entry.label || `${entry.title}${entry.year ? ` (${entry.year})` : ''}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
   const episodeLabel = (show, season, entry) => entry.label || `${show} ${episodeCode(season, entry.episode)}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
+  // Episodes oldest first (S01E01 on top), and seasons oldest first — the
+  // Map iteration order is the order the episodes were added to the playlist,
+  // which is not the order the box should read them in.
   const byEpisode = (a, b) => (Number(a.episode) || 0) - (Number(b.episode) || 0);
+  const bySeasonPair = ([a], [b]) => (Number(a) || 0) - (Number(b) || 0);
 
   // Playlist order, with every episode of a show folded into the show's first
   // position: [movie, movie, { show, seasons: Map(season → [episodes]) }, …]
@@ -189,7 +193,7 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
     if (!step.seasons) { write(main, step, movieLabel(step)); continue; }
     if (seriesLayout === 'markers') {
       marker(main, step.show);
-      for (const [season, episodes] of step.seasons) {
+      for (const [season, episodes] of [...step.seasons].sort(bySeasonPair)) {
         marker(main, `${step.show} - Season ${season}`);
         for (const entry of [...episodes].sort(byEpisode)) {
           const label = episodeLabel(step.show, season, entry);
@@ -199,7 +203,7 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
       continue;
     }
     // seasons: one nested bouquet per show + season.
-    for (const [season, episodes] of step.seasons) {
+    for (const [season, episodes] of [...step.seasons].sort(bySeasonPair)) {
       const label = seasonLabel(step.show, season);
       let slug = `${bouquetSlug(step.show)}-s${String(season).padStart(2, '0')}`;
       for (let n = 2; slugs.has(slug); n += 1) slug = `${bouquetSlug(step.show)}-s${String(season).padStart(2, '0')}-${n}`;
@@ -829,7 +833,25 @@ export function previewBouquet(entries, { name = null } = {}) {
   };
 }
 
+/**
+ * Preview of both bouquets the playlist publishes: movies in the movie
+ * bouquet, series episodes in the series bouquet (the split the push uses).
+ */
+export function previewBouquets(entries, { movieName = null, seriesName = null } = {}) {
+  const cfg = getConfig().enigma2;
+  const isSeriesEntry = (entry) => Boolean(entry?.series || entry?.season);
+  const movie = previewBouquet(
+    entries.filter((entry) => !isSeriesEntry(entry)),
+    { name: movieName || cfg.bouquetName },
+  );
+  const series = previewBouquet(
+    entries.filter(isSeriesEntry),
+    { name: seriesName || cfg.seriesBouquetName },
+  );
+  return { movie, series };
+}
+
 export default {
-  buildBouquet, patchBouquetsTv, pushBouquet, previewBouquet, status, encodeE2Url, serviceRef,
+  buildBouquet, patchBouquetsTv, pushBouquet, previewBouquet, previewBouquets, status, encodeE2Url, serviceRef,
   matroskaOnBoxAdvice,
 };

@@ -4076,7 +4076,7 @@ const SETTINGS_SECTIONS = [
   {
     key: 'metadata', title: 'Metadata',
     fields: [
-      ['tmdbApiKey', 'password'], ['omdbApiKey', 'password'], ['language', 'text'],
+      ['tmdbApiKey', 'password'], ['omdbApiKey', 'password'], ['tvdbApiKey', 'password'], ['language', 'text'],
     ],
   },
   {
@@ -4085,6 +4085,7 @@ const SETTINGS_SECTIONS = [
       ['autoCheckEnabled', 'bool'], ['autoCheckIntervalMinutes', 'number'], ['autoRepairEnabled', 'bool'],
       ['prewarmEnabled', 'bool'], ['prewarmTrustMinutes', 'number'],
       ['autoRemoveWatched', 'bool'], ['autoRemoveWatchedDelaySec', 'number'], ['watchedPercent', 'number'],
+      ['seriesScheduleEnabled', 'bool'], ['seriesScheduleIntervalMinutes', 'number'], ['autoNextSeason', 'bool'],
     ],
   },
   {
@@ -4105,7 +4106,7 @@ const SETTINGS_SECTIONS = [
     key: 'enigma2', title: 'Enigma2',
     fields: [
       ['host', 'text'], ['port', 'number'], ['username', 'text'], ['password', 'password'],
-      ['bouquetName', 'text'], ['rootDir', 'text'], ['serviceType', 'select', ENIGMA2_SERVICE_TYPE_OPTIONS],
+      ['bouquetName', 'text'], ['seriesBouquetName', 'text'], ['rootDir', 'text'], ['serviceType', 'select', ENIGMA2_SERVICE_TYPE_OPTIONS],
       ['ftpEnabled', 'bool'], ['ftpPort', 'number'], ['autoPush', 'bool'], ['autoPushDelaySec', 'number'],
       ['seriesLayout', 'select', ['seasons', 'markers']],
     ],
@@ -4188,6 +4189,7 @@ const SETTINGS_LABELS = {
 
   'metadata.tmdbApiKey': ['TMDB API key', 'From https://www.themoviedb.org/settings/api — v3 key, free. Enables rich metadata in search and playlist.'],
   'metadata.omdbApiKey': ['OMDB API key', 'From https://www.omdbapi.com/apikey.aspx — optional, adds IMDb ratings.'],
+  'metadata.tvdbApiKey': ['TVDB API key', 'From thetvdb.com → your account → API key (v4). Answers whether a series is still running: the “series continues / ended” part of the season status in the EPG, and the message on the Enigma2 box when the last season of a series is watched. Optional — without it the season status shows what the Playlist knows.'],
   'metadata.language': ['Metadata language', 'e.g. en-US, nl-NL, de-DE for TMDB results.'],
 
   'playlist.autoCheckEnabled': ['Scheduled checks', 'Check every stream in the Playlist after startup and repeat on the interval below.'],
@@ -4200,6 +4202,10 @@ const SETTINGS_LABELS = {
   'playlist.autoRemoveWatchedDelaySec': ['Grace period (s)', 'Seconds to wait after the session ended before the item is removed, 0–3600 (default 60) — zapping away and straight back does not lose it.'],
   'playlist.watchedPercent': ['Watched at (%)', 'A title counts as seen once its furthest play head reached this share of the length (default 75). Used for the Watched tab, the Watcharr “finished” push and the automatic removal.'],
 
+  'playlist.seriesScheduleEnabled': ['Series schedule', 'Check the series in the Playlist for new seasons and episodes and add them automatically — in the same quality as the series’ existing episodes. The Enigma2 bouquet follows (Auto push). Off by default: a resolved episode costs a provider lookup and a probe.'],
+  'playlist.seriesScheduleIntervalMinutes': ['Series schedule interval (min)', 'How often the new-season/new-episode check runs; 15–10080 minutes, default every 6 hours. The first run starts shortly after boot.'],
+  'playlist.autoNextSeason': ['Load the next season when one is watched', 'When a season’s every episode is watched and the season leaves the Playlist: the next season is loaded automatically in the same quality as before. When it was the last season of a series TVDB says has ended, a message is shown on the Enigma2 box.'],
+
   'playlist.xtreamUsername': ['Username', 'Account name for the Xtream catalogue, “vumovie” by default. Letters, digits and . _ - ~ ! $ * + , ; : @ are safe — the account is part of the playback URL.'],
   'playlist.xtreamPassword': ['Password', 'Password the Xtream app sends. Leave it empty to keep using the playlist token as the password. Shown masked; leave it untouched to keep the current one. Changing it invalidates the links already saved in your IPTV app.'],
 
@@ -4207,7 +4213,8 @@ const SETTINGS_LABELS = {
   'enigma2.port': ['Port', 'Enigma2 web interface port, 80 by default.'],
   'enigma2.username': ['Username', 'Only needed when the box asks for a login.'],
   'enigma2.password': ['Password', 'Stored in /config/vumovie.json; shown masked after a reload.'],
-  'enigma2.bouquetName': ['Bouquet name', 'Name the playlist gets in the receiver bouquet list.'],
+  'enigma2.bouquetName': ['Bouquet name', 'Name the movie bouquet gets in the receiver bouquet list (movies). No spaces.'],
+  'enigma2.seriesBouquetName': ['Series bouquet name', 'Bouquet the series episodes go to; movies go to the bouquet name above, so the box reads a clean “vu-movie (TV)” and “vu-series (TV)” folder. No spaces.'],
   'enigma2.rootDir': ['Root directory', 'Folder on the box for the bouquet and the subtitle files.'],
   'enigma2.serviceType': ['Service type', 'Which player on the box opens a bouquet entry: 4097 = Enigma2’s own servicemp3 (GStreamer), 5001 = ServiceApp gstplayer, 5002 = ServiceApp exteplayer3, 1 = DVB (tuner). This decides what the Enigma2 output may write — GStreamer shows a black screen on Matroska arriving through the bouquet’s .ts reference, while exteplayer3 (5002) demuxes Matroska itself and is the only player that shows a soft subtitle track. MPEG-TS plays on all of them. 5001/5002 need the ServiceApp plugin on the box; re-push the bouquet after changing this.'],
   'enigma2.ftpEnabled': ['FTP upload', 'Upload the bouquet and subtitles over FTP instead of HTTP.'],
@@ -4318,6 +4325,58 @@ async function renderAutoRemoveStatus() {
   } catch (error) {
     out.textContent = `watched removal: ${error.message}`;
   }
+}
+
+/** Status line + run button under the Playlist settings card: the series schedule. */
+function seriesScheduleStatusText(status) {
+  if (!status) return 'series schedule: status unavailable';
+  const when = (iso) => String(iso || '').slice(0, 16).replace('T', ' ');
+  const parts = [status.enabled
+    ? `series schedule on — new seasons/episodes are checked every ${status.intervalMinutes} min`
+    : 'series schedule off — new seasons/episodes are not added automatically'];
+  if (status.running) parts.push('a check is running');
+  else if (status.nextRunAt) parts.push(`next check ${when(status.nextRunAt)}`);
+  const last = status.lastSummary;
+  if (last) {
+    parts.push(last.skipped
+      ? 'last check skipped'
+      : `last check ${when(status.lastFinishedAt || last.at)}: ${last.shows} series, ${last.added} episode(s) added${last.failed ? `, ${last.failed} failed` : ''}${last.completions ? `, ${last.completions} season(s) completed` : ''}`);
+  } else if (status.enabled) parts.push('nothing checked yet this run');
+  if (status.seasons) {
+    const seen = status.seasons;
+    if (seen.completed) parts.push(`${seen.completed} season(s) completed since start${seen.nextSeasons ? `, ${seen.nextSeasons} next season(s) loaded` : ''}${seen.endedMessages ? `, ${seen.endedMessages} ended-series message(s) sent` : ''}`);
+  }
+  return parts.join(' · ');
+}
+
+async function renderSeriesScheduleStatus() {
+  const out = $('#series-schedule-status');
+  if (!out) return;
+  try {
+    out.textContent = seriesScheduleStatusText(await api('/api/playlist/series-schedule', { silent: true }));
+  } catch (error) {
+    out.textContent = `series schedule: ${error.message}`;
+  }
+}
+
+function wireSeriesScheduleTools() {
+  $('#btn-series-schedule-run')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const out = $('#series-schedule-status');
+    if (out) out.innerHTML = '<span class="spin"></span> Checking the series…';
+    try {
+      const data = await api('/api/playlist/series-schedule/run', { method: 'POST', silent: true });
+      toast(data.skipped
+        ? 'A series check is already running'
+        : `Series check: ${data.shows} series checked, ${data.added} episode(s) added`, data.added ? 'ok' : 'info', 8000);
+    } catch (error) {
+      toast(`Series check failed: ${error?.data?.error || error.message}`, 'err', 10000);
+    } finally {
+      button.disabled = false;
+      renderSeriesScheduleStatus().catch(() => {});
+    }
+  });
 }
 
 function wireAutoPushTools() {
@@ -4497,6 +4556,7 @@ async function loadSettings() {
           const inputType = type === 'password' ? 'password' : type === 'number' ? 'number' : 'text';
           const constraints = section.key !== 'playlist' ? ''
             : key === 'autoCheckIntervalMinutes' ? ' min="15" max="10080" step="15"'
+            : key === 'seriesScheduleIntervalMinutes' ? ' min="15" max="10080" step="15"'
             : key === 'prewarmTrustMinutes' ? ' min="2" max="240" step="1"'
             : key === 'autoRemoveWatchedDelaySec' ? ' min="0" max="3600" step="10"'
             : key === 'watchedPercent' ? ' min="1" max="100" step="1"' : '';
@@ -4506,7 +4566,11 @@ async function loadSettings() {
         ${section.key === 'xtream' ? xtreamAccountNote(source) : ''}
         ${section.key === 'watcharr' ? watcharrTools() : ''}
         ${section.key === 'enigma2' ? enigma2AutoPushTools() : ''}
-        ${section.key === 'playlist' ? '<div class="mut" id="autoremove-status" role="status" aria-live="polite" style="margin-top:8px">…</div>' : ''}
+        ${section.key === 'playlist' ? `<div class="row" style="margin-top:10px">
+          <button type="button" class="btn sm ghost" id="btn-series-schedule-run" title="check the playlist's series for new seasons/episodes right now (the same run the schedule does)">↻ run series check now</button>
+        </div>
+        <div class="mut" id="autoremove-status" role="status" aria-live="polite" style="margin-top:8px">…</div>
+        <div class="mut" id="series-schedule-status" role="status" aria-live="polite" style="margin-top:8px">…</div>` : ''}
       </div>`;
     }).join('');
     wireWatcharrTools();
@@ -4514,6 +4578,8 @@ async function loadSettings() {
     wireAutoPushTools();
     renderAutoPushStatus().catch(() => {});
     renderAutoRemoveStatus().catch(() => {});
+    wireSeriesScheduleTools();
+    renderSeriesScheduleStatus().catch(() => {});
     const hint = $('#settings-hint');
     if (hint) hint.textContent = `${SETTINGS_SECTIONS.length} section(s) loaded from /api/config`;
   } catch (error) {
@@ -4570,6 +4636,7 @@ async function saveSettings() {
   if (patch.watcharr) setTimeout(() => renderWatcharrStatus().catch(() => {}), 400);
   if (patch.enigma2 || patch.playlist) setTimeout(() => renderAutoPushStatus().catch(() => {}), 400);
   if (patch.playlist) setTimeout(() => renderAutoRemoveStatus().catch(() => {}), 400);
+  if (patch.playlist) setTimeout(() => renderSeriesScheduleStatus().catch(() => {}), 400);
   if (loginTouched) {
     if (loginAfter && passwordAfter) toast(`Login “${loginAfter}” is active now — the browser asks for it on the next request`, 'warn', 10000);
     else if (loginAfter) toast(`No password set, so the login stays off — the UI is open on the LAN. Add a password to switch “${loginAfter}” on.`, 'warn', 10000);

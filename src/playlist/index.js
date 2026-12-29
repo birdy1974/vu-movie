@@ -1093,20 +1093,53 @@ export function bouquetSeriesFields(stream) {
   return { kind: 'series', series: group.show, season: group.season, episode: group.episode };
 }
 
-/** The Enigma2 bouquet for the enabled items, in playlist order. */
-export async function bouquet(baseUrl, { serviceType = null } = {}) {
+/**
+ * The two Enigma2 bouquets of the enabled items, in playlist order: **movies
+ * go to the movie bouquet** (`enigma2.bouquetName`, `vu-movie`) and **series
+ * episodes to the series bouquet** (`enigma2.seriesBouquetName`,
+ * `vu-series`). The two never share a bouquet file, so on the box the
+ * operator reads a clean "vu-movie (TV)" folder and a "vu-series (TV)"
+ * folder instead of one mixed list.
+ */
+export async function bouquets(baseUrl, { serviceType = null } = {}) {
   const streams = await enabledStreams();
-  const entries = streams.map((stream) => ({
+  const type = serviceType || getConfig().enigma2.serviceType || 4097;
+  const layout = getConfig().enigma2.seriesLayout;
+  const entryOf = (stream) => ({
     title: stream.title,
     year: stream.year,
     url: store.urlsFor(stream, baseUrl).forBox,
     description: `${stream.title}${stream.year ? ` (${stream.year})` : ''}`,
     subtitle: stream.profile?.subtitlePath ? (stream.profile.subtitleLanguage || '').slice(0, 3) : null,
     ...bouquetSeriesFields(stream),
-  }));
-  const type = serviceType || getConfig().enigma2.serviceType || 4097;
-  const built = enigma2.buildBouquet({ name: name(), serviceType: type, entries, layout: getConfig().enigma2.seriesLayout });
-  return { ...built, count: entries.length, warnings: bouquetContainerWarnings(streams, built.serviceType) };
+  });
+  const isSeries = (stream) => history.kindOf(stream.kind) === 'series';
+  const movieEntries = streams.filter((stream) => !isSeries(stream)).map(entryOf);
+  const seriesEntries = streams.filter(isSeries).map(entryOf);
+  const movie = enigma2.buildBouquet({
+    name: getConfig().enigma2.bouquetName || name(), serviceType: type, entries: movieEntries, layout,
+  });
+  const series = enigma2.buildBouquet({
+    name: getConfig().enigma2.seriesBouquetName || `${name()}-series`, serviceType: type, entries: seriesEntries, layout,
+  });
+  return {
+    movie,
+    series,
+    count: streams.length,
+    movieCount: movie.entries,
+    seriesCount: series.entries,
+    warnings: bouquetContainerWarnings(streams, type),
+  };
+}
+
+/**
+ * The movie bouquet alone — the shape the outputs route and older callers
+ * used. Series episodes are not part of it (they live in the series
+ * bouquet, see bouquets()).
+ */
+export async function bouquet(baseUrl, { serviceType = null } = {}) {
+  const { movie, count, warnings } = await bouquets(baseUrl, { serviceType });
+  return { ...movie, count, warnings };
 }
 
 /**
@@ -1148,6 +1181,6 @@ export async function summary() {
 
 export default {
   name, token, tokenMatches, saveItems, sync, entries, enabledStreams, addItems, removeItem, additionHistory, duplicates, findDuplicates, titleIdentity, titleKeys, sameTitle,
-  removalHistory, knownTitles, watchState, updateItem, reorder, assignTemplate, attachSubtitle, detachSubtitle, pushSubtitle, playlistText, zapRelayUrl, bouquet, summary,
+  removalHistory, knownTitles, watchState, updateItem, reorder, assignTemplate, attachSubtitle, detachSubtitle, pushSubtitle, playlistText, zapRelayUrl, bouquet, bouquets, summary,
   configWritableNow,
 };

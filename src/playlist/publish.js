@@ -1,19 +1,21 @@
 /**
- * Publishing the playlist to the Enigma2 receiver: the bouquet (enabled items,
- * in order) followed by the EPG plots — one code path for the **push** button
- * on the Playlist tab and for the automatic push after a playlist change
- * (see ./autopush.js).
+ * Publishing the playlist to the Enigma2 receiver: the bouquets (movies in
+ * the movie bouquet, series in the series bouquet) followed by the EPG
+ * plots — one code path for the **push** button on the Playlist tab and for
+ * the automatic push after a playlist change (see ./autopush.js).
  *
  * The whole bouquet + EPG publication is serialised: a second push must not
- * replace the bouquet while the first is still waiting for metadata and then
- * receive the first push's stale EPG mapping.
+ * replace the bouquets while the first is still waiting for metadata and
+ * then receive the first push's stale EPG mapping.
  */
+
 import { getConfig } from '../core/config.js';
 import { errorText, log } from '../core/log.js';
 import * as store from '../streams/store.js';
 import * as enigma2 from '../enigma2/index.js';
 import { pushPlaylistEpg } from '../enigma2/epg.js';
 import { enrichEpgPlots } from '../enigma2/epg-metadata.js';
+import { enrichSeriesEpgStatus } from './season-status.js';
 import { storedPlot, backfillStoredPlots, providersConfigured } from '../metadata/plots.js';
 import * as playlist from './index.js';
 import { kickPlaylistPrewarm } from './maintenance.js';
@@ -27,9 +29,14 @@ export function serialPlaylistPush(operation) {
   return current;
 }
 
+/** Whether an entry is a series episode (the series bouquet carries those). */
+function isSeriesEntry(entry) {
+  return Boolean(entry.series || entry.season);
+}
+
 /** The bouquet entries of the enabled playlist items, with the relay URL the box uses. */
 export async function bouquetEntries(baseUrl) {
-  return (await playlist.enabledStreams()).map((stream) => ({
+  const entries = (await playlist.enabledStreams()).map((stream) => ({
     title: stream.title,
     year: stream.year,
     url: store.urlsFor(stream, baseUrl).forBox,
@@ -43,34 +50,82 @@ export async function bouquetEntries(baseUrl) {
     subtitle: stream.profile?.subtitlePath ? (stream.profile.subtitleLanguage || '').slice(0, 3) : null,
     ...playlist.bouquetSeriesFields(stream),
   }));
+  // The season status line (Season 1 · complete · 10 episodes · 2 seasons ·
+  // series continues) rides on the series entries: the EPG title and the
+  // bouquet description both carry it. Bounded and cached; without a TVDB
+  // key the line still shows what the Playlist knows.
+  try {
+    return await enrichSeriesEpgStatus(entries, {
+      watchStateFor: (streamId) => playlist.watchState({ streamId }),
+      removals: playlist.removalHistory(),
+    });
+  } catch (err) {
+    log.warn('playlist', 'series season status could not be enriched — the bouquet keeps the plain description', { error: errorText(err) });
+    return entries;
+  }
 }
 
 /**
- * Push the playlist bouquet (and its EPG) to the receiver.
+ * Push the playlist bouquets (and their EPG) to the receiver.
+ *
+ * Two bouquets go out: the enabled **movies** into the movie bouquet and the
+ * **series episodes** into the series bouquet (Settings → Enigma2; both are
+ * registered in bouquets.tv). The series bouquet is skipped when there is
+ * nothing series-shaped in the playlist.
  *
  * @param {string} baseUrl  the LAN base URL the bouquet links point at
  * @param {object} options  `dryRun` builds and validates without touching the
  *   box; `serviceType` overrides the configured player; `reason` is for the log
  * @param {object} deps     `pushBouquet` is injectable for tests
  * @returns {{ built, warnings, result, epg }} — `result.ok` says whether the
- *   bouquet is on the box; `epg` is the EPG outcome (null on dry runs/failures)
+ *   bouquets are on the box; `epg` is the EPG outcome (null on dry runs/failures)
  */
 export async function publishPlaylist(baseUrl, { dryRun = false, serviceType = null, reason = 'manual' } = {}, { pushBouquet = enigma2.pushBouquet } = {}) {
   const outcome = await serialPlaylistPush(async () => {
-    const built = await playlist.bouquet(baseUrl, { serviceType: Number(serviceType) || null });
+    const built = await playlist.bouquets(baseUrl, { serviceType: Number(serviceType) || null });
     const warnings = built.warnings || [];
     const entries = await bouquetEntries(baseUrl);
-    const result = await pushBouquet(entries, { name: playlist.name(), dryRun });
+    const movieEntries = entries.filter((entry) => !isSeriesEntry(entry));
+    const seriesEntries = entries.filter(isSeriesEntry);
+
+    const pushOne = async (label, bouquet, list) => {
+      if (!list.length) return { ok: true, skipped: true, label };
+      const result = await pushBouquet(list, { name: bouquet.name, dryRun });
+      return { ...result, label };
+    };
+    const movieResult = await pushOne('movie', built.movie, movieEntries);
+    const seriesResult = await pushOne('series', built.series, seriesEntries);
+
+    const result = {
+      ok: movieResult.ok === true && seriesResult.ok !== false,
+      movie: movieResult,
+      series: seriesResult,
+      // Compatibility with the single-bouquet push: one flag for the reload.
+      reloadOk: movieResult.reloadOk === true && (seriesResult.skipped || seriesResult.reloadOk !== false),
+      error: movieResult.ok === true ? (seriesResult.ok === false ? seriesResult.error : null) : movieResult.error,
+    };
+    if (!movieEntries.length && !seriesEntries.length) {
+      result.ok = false;
+      result.error = 'nothing to push — no streams selected';
+    }
+
     let epg = null;
     if (result.ok && !dryRun) {
-      if (!result.reloadOk) {
+      if (!movieResult.reloadOk && !seriesResult.skipped) {
         epg = { state: 'error', message: 'Bouquet uploaded but reload failed; EPG import not requested. Restore OpenWebif and push again.' };
       } else {
         try {
           // Plots come stored on the stream records (add time + backfill);
           // the bounded lookup is only a last resort for entries without one.
           const enriched = await enrichEpgPlots(entries);
-          epg = pushPlaylistEpg(enriched, result.bouquet, getConfig().enigma2);
+          // The pushed bouquets carry the enriched entries (with their season
+          // status): the EPG title is paired with the service entries the
+          // bouquet actually recorded, so the status rides the EPG too.
+          const epgBouquets = [
+            movieResult.bouquet,
+            ...(seriesResult.bouquet ? [seriesResult.bouquet] : []),
+          ].filter((bouquet) => bouquet && bouquet.text);
+          epg = pushPlaylistEpg(enriched, epgBouquets, getConfig().enigma2);
           const missing = enriched.filter((entry) => !String(entry.plot || '').trim()).length;
           epg.plots = { total: enriched.length, missing };
           if (missing && providersConfigured()) {
@@ -89,8 +144,10 @@ export async function publishPlaylist(baseUrl, { dryRun = false, serviceType = n
   });
   const { built, result } = outcome;
   log.info('playlist', `bouquet ${result.ok ? 'pushed' : 'push failed'} from the playlist`, {
-    reason, entries: built.count, dryRun, via: result.transport?.via || result.transport || null,
-    serviceType: built.serviceType, player: built.player, ...(result.ok ? {} : { error: result.error }),
+    reason, entries: built.count, movies: built.movieCount, series: built.seriesCount, dryRun,
+    via: result.movie?.transport?.via || result.movie?.transport || null,
+    serviceType: built.movie.serviceType, player: built.movie.player,
+    ...(result.ok ? {} : { error: result.error }),
   });
   // Prove (and if needed repair) enabled links without holding the push open.
   if (result.ok && !dryRun) kickPlaylistPrewarm({ reason: 'bouquet-push' });
