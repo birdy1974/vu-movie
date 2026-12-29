@@ -159,6 +159,13 @@ test('a client that reports nothing gets the safe transcode, never a blind remux
   const unknown = decideWebProfile({ probe: null, videoCodecs: ['avc1'], audioCodecs: ['mp4a'] });
   assert.equal(unknown.decisions.copy, false);
   assert.match(unknown.decisions.reasons.join(' '), /no probe result/);
+  // A missing probe is NOT proof of a silent source: the audio must be kept
+  // (transcoded to AAC), never dropped with `-an`. Regression: every stream
+  // saved without a probe used to play back with no sound at all.
+  assert.equal(unknown.decisions.audio.action, 'transcode');
+  assert.equal(unknown.decisions.audio.target, 'aac');
+  assert.equal(unknown.profile.audioCodec, 'aac');
+  assert.equal(unknown.profile.mode, 'auto');
 });
 
 test('the web profile overwrites the item template — that is the relay merge order', () => {

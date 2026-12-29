@@ -120,7 +120,14 @@ export function decideWebProfile({ probe = {}, videoCodecs = [], audioCodecs = [
 
   const videoFamilyName = videoFamily(videoCodec);
   const audioFamilyName = audioFamily(audioCodec);
-  const hasAudio = Boolean(sourceAudio) || probe?.hasAudio === true;
+  // A probe that never ran (probe() returned null — ffprobe failed, timed out,
+  // or the stream was saved without one) tells us nothing about the audio.
+  // The source almost certainly carries sound, so a missing probe must NOT be
+  // read as "this stream is silent": keep the audio track (transcoded to AAC)
+  // instead of dropping it. Only a probe that actually ran and found no audio
+  // tracks justifies a silent output.
+  const probeRan = Boolean(probe);
+  const hasAudio = Boolean(sourceAudio) || !probeRan;
   // A browser that reported nothing at all is not “supports everything”: treat
   // it as unknown and transcode, so the preview plays instead of failing with a
   // demuxer error the operator has to decode.
