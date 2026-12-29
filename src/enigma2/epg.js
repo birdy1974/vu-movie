@@ -21,10 +21,20 @@ export function epgIdentity(ref) {
   return values.map((value) => Number.parseInt(value, 16)).join(':');
 }
 
+/**
+ * Accept either one bouquet or the list of bouquets a push wrote (the movie
+ * bouquet + the series bouquet): everything below keys off the union of their
+ * service pairs and file names.
+ */
+function asBouquetList(bouquet) {
+  if (Array.isArray(bouquet)) return bouquet.filter(Boolean);
+  return bouquet ? [bouquet] : [];
+}
+
 /** A different bouquet with the same EPG identity would receive our plot too. */
 export function assertNoExternalEpgCollisions(items, bouquet, receiver) {
   const own = new Map(items.map((item) => [epgIdentity(item.ref), item]));
-  const ours = new Set(bouquet.fileNames || [bouquet.fileName]);
+  const ours = new Set(asBouquetList(bouquet).flatMap((entry) => entry.fileNames || [entry.fileName]));
   const names = receiver.list();
   for (const name of names) {
     if (!/^userbouquet\.[A-Za-z0-9._-]+\.(?:tv|radio)$/.test(name) || ours.has(name)) continue;
@@ -45,26 +55,43 @@ export function assertNoExternalEpgCollisions(items, bouquet, receiver) {
 
 /** Use the actual generated service references, not a second approximation. */
 export function epgItems(entries, bouquet) {
-  // The bouquet writes series as show/season blocks, so its order is not the
-  // playlist order: take the pairs it recorded. Markers (1:64:…) are not
-  // services and get no EPG. Older callers hand in a bouquet without
-  // `services`; for those the lines are paired with the entries by index.
-  const pairs = Array.isArray(bouquet.services)
-    ? bouquet.services.map((item) => [item.ref, item.entry])
-    : (() => {
-      const refs = bouquet.text.split('\n').filter((line) => line.startsWith('#SERVICE ') && !line.startsWith('#SERVICE 1:64:')).map((line) => line.slice(9));
+  // The bouquets write series as show/season blocks, so their order is not
+  // the playlist order: take the pairs they recorded, bouquet by bouquet.
+  // Markers (1:64:…) are not services and get no EPG. Older callers hand in
+  // a bouquet without `services`; for those the lines are paired with the
+  // entries by index.
+  const list = asBouquetList(bouquet);
+  const pairs = [];
+  for (const item of list) {
+    if (Array.isArray(item.services)) {
+      pairs.push(...item.services.map((service) => [service.ref, service.entry]));
+    } else {
+      const refs = item.text.split('\n').filter((line) => line.startsWith('#SERVICE ') && !line.startsWith('#SERVICE 1:64:')).map((line) => line.slice(9));
       const selected = entries.filter((entry) => entry?.url);
       if (refs.length !== selected.length) throw new Error('bouquet and EPG entries do not match');
-      return refs.map((ref, index) => [ref, selected[index]]);
-    })();
+      pairs.push(...refs.map((ref, index) => [ref, selected[index]]));
+    }
+  }
+  if (!pairs.length) {
+    const refs = list[0]?.text.split('\n').filter((line) => line.startsWith('#SERVICE ') && !line.startsWith('#SERVICE 1:64:')).map((line) => line.slice(9));
+    const selected = entries.filter((entry) => entry?.url);
+    if (!refs?.length) return [];
+    if (refs.length !== selected.length) throw new Error('bouquet and EPG entries do not match');
+    pairs.push(...refs.map((ref, index) => [ref, selected[index]]));
+  }
   const ids = new Set();
   return pairs.map(([ref, entry]) => {
     const key = epgIdentity(ref);
     if (!key) throw new Error('invalid bouquet service reference for EPG');
     if (ids.has(key)) throw new Error(`duplicate bouquet EPG identity ${key}; EPG mapping cannot be safely published`);
     ids.add(key);
+    // The season status line (when the entry carries one) belongs in the EPG
+    // title: it is what the operator reads for a series episode.
+    const title = entry.seriesStatus
+      ? `${entry.title || 'Untitled'}${entry.year ? ` (${entry.year})` : ''} · ${entry.seriesStatus}`
+      : `${entry.title || 'Untitled'}${entry.year ? ` (${entry.year})` : ''}`;
     const id = `vumovie-${crypto.createHash('sha256').update(ref).digest('hex').slice(0, 24)}`;
-    return { id, ref: cleanXml(ref), title: cleanXml(`${entry.title || 'Untitled'}${entry.year ? ` (${entry.year})` : ''}`), plot: cleanXml(entry.plot || '').trim().slice(0, 1500) || 'No plot available.' };
+    return { id, ref: cleanXml(ref), title: cleanXml(title), plot: cleanXml(entry.plot || '').trim().slice(0, 1500) || 'No plot available.' };
   });
 }
 
@@ -97,11 +124,18 @@ function ftpFor(cfg, rootDir) {
   return createFtpFileTransport({ ...cfg, rootDir }, { createDirs: rootDir === HELPER_DIR });
 }
 
-/** Called only after a successful, reloaded playlist bouquet push. */
+/**
+ * Called only after a successful, reloaded playlist bouquet push.
+ *
+ * `bouquet` may be one bouquet or the list the push wrote (the movie
+ * bouquet + the series bouquet); one EPG import covers all of their
+ * service references.
+ */
 export function pushPlaylistEpg(entries, bouquet, cfg, { transportFor = ftpFor, now = Date.now(), requestId = crypto.randomUUID() } = {}) {
-  const items = epgItems(entries, bouquet);
+  const list = asBouquetList(bouquet);
+  const items = epgItems(entries, list);
   const receiver = transportFor(cfg, cfg.rootDir || '/etc/enigma2');
-  assertNoExternalEpgCollisions(items, bouquet, receiver);
+  assertNoExternalEpgCollisions(items, list, receiver);
   const epg = transportFor(cfg, EPG_DIR);
   // Fail before creating a plugin when EPGImport's directory is not accessible.
   epg.list();
@@ -115,7 +149,8 @@ export function pushPlaylistEpg(entries, bouquet, cfg, { transportFor = ftpFor, 
   }
   epg.writeAtomic('vumovie.channels.xml', buildChannels(items));
   epg.writeAtomic('vumovie.sources.xml', buildSource());
-  epg.writeAtomic('vumovie.json', JSON.stringify({ version: 1, requestId, bouquetFile: bouquet.fileName, bouquetFiles: bouquet.fileNames || [bouquet.fileName], items }));
+  const bouquetFiles = list.flatMap((entry) => entry.fileNames || [entry.fileName]);
+  epg.writeAtomic('vumovie.json', JSON.stringify({ version: 1, requestId, bouquetFile: list[0]?.fileName || '', bouquetFiles, items }));
   epg.writeAtomic('vumovie.xml', buildXmltv(items, now));
   // Commit marker last: the helper must never import a partially published set.
   epg.writeAtomic('vumovie.request.json', JSON.stringify({ id: requestId, at: now }));

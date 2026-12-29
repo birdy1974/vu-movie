@@ -73,20 +73,29 @@ test('a season is one unit: its episodes stay together and in episode order howe
   assert.deepEqual(again, ['w11', 'w12', 'w13', 'w21', 'heat'], 'the season claims the position of its first episode');
 });
 
-test('the bouquet of the playlist is vu-movie (TV) / The Wire S01 / The Wire S01E01 … (season bouquets); markers on request', async () => {
-  const built = await playlist.bouquet('http://nas:8080');
-  const top = built.text.split('\n').filter((line) => line.startsWith('#DESCRIPTION')).map((line) => line.slice(13));
-  assert.deepEqual(top, ['The Wire S01', 'The Wire S02', 'Heat (1995)']);
-  assert.deepEqual(built.children.map((child) => child.name), ['The Wire S01', 'The Wire S02']);
-  const s1 = built.children[0].text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
+test('the bouquets split movies (vu-movie) from series (vu-series); episodes oldest first; markers on request', async () => {
+  const built = await playlist.bouquets('http://nas:8080');
+  // Movies: one bouquet, the movie alone.
+  assert.equal(built.movie.fileName, 'userbouquet.vu-movie.tv');
+  const movieTop = built.movie.text.split('\n').filter((line) => line.startsWith('#DESCRIPTION')).map((line) => line.slice(13));
+  assert.deepEqual(movieTop, ['Heat (1995)']);
+  // Series: one bouquet, the two seasons as nested files.
+  assert.equal(built.series.fileName, 'userbouquet.vu-series.tv');
+  const top = built.series.text.split('\n').filter((line) => line.startsWith('#DESCRIPTION')).map((line) => line.slice(13));
+  assert.deepEqual(top, ['The Wire S01', 'The Wire S02']);
+  assert.deepEqual(built.series.children.map((child) => child.name), ['The Wire S01', 'The Wire S02']);
+  const s1 = built.series.children[0].text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
   assert.deepEqual(s1, ['The Wire S01E01', 'The Wire S01E02', 'The Wire S01E03']);
+  assert.equal(built.movie.entries, 1);
+  assert.equal(built.series.entries, 4);
   assert.equal(built.count, 5);
 
   config.saveConfig({ enigma2: { seriesLayout: 'markers' } });
-  const flat = await playlist.bouquet('http://nas:8080');
-  const names = flat.text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
-  assert.deepEqual(names, ['The Wire', 'The Wire - Season 1', 'The Wire S01E01', 'The Wire S01E02', 'The Wire S01E03', 'The Wire - Season 2', 'The Wire S02E01', 'Heat (1995)']);
-  assert.equal(flat.markers, 3);
+  const flat = await playlist.bouquets('http://nas:8080');
+  const names = flat.series.text.split('\n').filter((line) => line.startsWith('#SERVICE')).map((line) => line.slice(line.lastIndexOf(':') + 1));
+  assert.deepEqual(names, ['The Wire', 'The Wire - Season 1', 'The Wire S01E01', 'The Wire S01E02', 'The Wire S01E03', 'The Wire - Season 2', 'The Wire S02E01']);
+  assert.equal(flat.series.markers, 3);
+  assert.ok(!flat.movie.text.includes('The Wire'), 'movies never carry series entries');
   config.saveConfig({ enigma2: { seriesLayout: 'seasons' } });
 });
 
@@ -105,8 +114,9 @@ test('season routes: one patch / one removal for every episode; GET carries grou
   assert.equal(res.body.items.filter((item) => item.group?.key === s1.key).every((item) => item.enabled === false), true);
   assert.equal(res.body.items.find((item) => item.streamId === 'w21').enabled, true, 'the other season untouched');
   assert.equal(res.body.groups.find((g) => g.season === 1).enabled, 0);
-  const disabledBouquet = await playlist.bouquet('http://nas:8080');
-  assert.ok(!disabledBouquet.text.includes('Season 1'), 'a disabled season leaves the bouquet');
+  const disabled = await playlist.bouquets('http://nas:8080');
+  assert.ok(!disabled.series.text.includes('Season 1'), 'a disabled season leaves the series bouquet');
+  assert.ok(disabled.movie.text.includes('Heat (1995)'), 'the movie stays in the movie bouquet');
 
   res = await call('PATCH', `/api/playlist/groups/${key}`, { enabled: true, templateId: 'tpl-x' });
   assert.equal(res.body.items.filter((item) => item.group?.key === s1.key).every((item) => item.enabled && item.templateId === 'tpl-x'), true);

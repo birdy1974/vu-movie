@@ -235,6 +235,27 @@ permissions, Container Manager project import, firewall, where the data lives).
   Watched with reason *watched* and tagged in Search like any removed title.
   An episode goes on its own — the rest of its season stays. Status under
   `GET /api/playlist/autoremove` and on the Settings card.
+* **Series grow by themselves: the schedule, season progression and the
+  season status.** **Settings → Playlist → Series schedule**
+  (`PLAYLIST_SERIES_SCHEDULE`, off by default) checks every series in the
+  Playlist on the interval (`seriesScheduleIntervalMinutes`, 6 h by default)
+  for **new seasons and new episodes** and adds them automatically **in the
+  same quality as the series' existing episodes** — the episodes already in
+  the Playlist decide the quality, and the picker's Full-HD-first fallback
+  applies when the series has nothing to measure. Episodes removed by hand
+  are never re-added. When a season's every episode is **watched** and the
+  season leaves the Playlist (the watched removal above), **the next season
+  is loaded automatically**, in the same quality as before; when it was the
+  **last season** and **TVDB** says the series has **ended**, a **message is
+  shown on the Enigma2 box** (the EPG helper's MessageBox, one acknowledgement
+  per message). TVDB (`TVDB_API_KEY`, or Settings → Metadata) is what answers
+  "does the series still continue or is it ended"; the same fact, with the
+  episode and season counts, rides the **season status line** the EPG shows
+  for every series entry — `Season 1 · complete · 10 episodes · 2 seasons ·
+  series continues` (without a TVDB key the line shows what the Playlist
+  knows). Status and a **↻ run series check now** button on the Settings card,
+  `GET /api/playlist/series-schedule` and `POST
+  /api/playlist/series-schedule/run`.
 * **Watcharr two-way sync** (Settings → Watcharr). A self-hosted
   [Watcharr](https://github.com/sbondCo/Watcharr) keeps the one watched list
   for everything you see; vu-movie talks to it with the same login the web UI
@@ -571,33 +592,42 @@ warning when it cannot, so "the box shows nothing" is answerable from the Logs
 page instead of from guesswork.
 
 ### Enigma2 bouquet
-* Generates `userbouquet.<name>.tv` with `#SERVICE <type>:…` entries and
-  `#DESCRIPTION` lines. Movies are one service each, in playlist order.
-  **Series are nested season bouquets** (Settings → Enigma2 → *Series
+* Generates **two bouquets** — movies and series never share a file, so the
+  box reads a clean folder for each: **`vu-movie`** (`ENIGMA2_BOUQUET`) for
+  the movies and **`vu-series`** (`ENIGMA2_SERIES_BOUQUET`) for the series
+  episodes, both registered in `bouquets.tv`. Each has `#SERVICE <type>:…`
+  entries and `#DESCRIPTION` lines; movies are one service each, in playlist
+  order. **Series are nested season bouquets** (Settings → Enigma2 → *Series
   layout* = `seasons`, `ENIGMA2_SERIES_LAYOUT`, the default), the structure
   [stalker-proxy-manager](https://github.com/birdy1974/stalker-proxy-manager)
   writes: on the box it reads
 
   ```
-  vu-movie (TV)
-  ├─ Dune (2024)
-  ├─ Trinity S01            → userbouquet.vu-movie.trinity-s01.tv
+  vu-series (TV)
+  ├─ Trinity S01            → userbouquet.vu-series.trinity-s01.tv
   │   ├─ Trinity S01E01
   │   └─ Trinity S01E02
-  └─ Trinity S02            → userbouquet.vu-movie.trinity-s02.tv
+  └─ Trinity S02            → userbouquet.vu-series.trinity-s02.tv
   ```
 
-  Every show + season gets its own file `userbouquet.<name>.<show>-sNN.tv`
+  Episodes are written **oldest first** — S01E01 on top, seasons in season
+  order.
+
+  Every show + season gets its own file `userbouquet.<series-name>.<show>-sNN.tv`
   (`#NAME Trinity S01`, episodes `Trinity S01E01` in episode order), and the
   main bouquet points at it with a `1:7:1:…:FROM BOUQUET "…" ORDER BY
   bouquet` entry at the place the show first appears in the playlist — a show
   is one block wherever its episodes sit. A push uploads the season files
   before the main bouquet, and removes season files of ours that the playlist
-  no longer has; only the main bouquet is listed in `bouquets.tv`. The
+  no longer has; **both bouquets** are listed in `bouquets.tv`. The
   **preview** shows every file. With `markers` everything is one file: a
   marker (`1:64:…`) with the show's name, a marker `Show - Season N` per
   season, then the episodes — markers get no EPG entry. In both layouts the
-  EPG mapping follows the written order (main file, then the season files).
+  EPG mapping follows the written order (main file, then the season files),
+  and every series entry carries its **season status** — `Season 1 · complete
+  · 10 episodes · 2 seasons · series continues` — in the EPG title and the
+  bouquet description (see the series schedule for where the
+  continues/ended fact comes from).
 * **Push automatically on playlist changes** (Settings → Enigma2,
   `ENIGMA2_AUTO_PUSH=true`, off by default): every change to the playlist —
   a title added or removed, the order changed, an item enabled or disabled,

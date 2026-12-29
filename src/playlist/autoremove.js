@@ -23,6 +23,7 @@ import { getConfig } from '../core/config.js';
 import { errorText, log } from '../core/log.js';
 import * as history from './history.js';
 import * as playlist from './index.js';
+import * as seasonProgress from './season-progress.js';
 import * as relay from '../streams/relay.js';
 
 export const DEFAULT_DELAY_SEC = 60;
@@ -103,6 +104,18 @@ async function run(streamId, title) {
     state.counters.removed += result.removed ? 1 : 0;
     state.last = { at: new Date().toISOString(), streamId, title: label, ok: true, percent: entry.watch.percent, error: null };
     log.info('playlist', `"${label}" watched (${entry.watch.percent}%) — removed from the playlist`, { streamId });
+    // A watched episode leaving the Playlist may complete its season: the next
+    // season is then loaded in the series' own quality (or, when the series
+    // is over, the receiver is told). Fire-and-forget — the removal itself
+    // must not wait on the network.
+    if (getConfig().playlist.autoNextSeason !== false && entry.group) {
+      seasonProgress.checkSeasonComplete({
+        show: entry.group.show, season: entry.group.season,
+        year: entry.stream.year || null,
+        tmdbId: entry.stream.tmdbId || entry.stream.payload?.meta?.tmdbId || null,
+        reason: 'watched-removal',
+      }).catch((err) => log.warn('playlist', `season progression after "${label}" failed`, { error: errorText(err) }));
+    }
     return state.last;
   } catch (err) {
     state.counters.failures += 1;

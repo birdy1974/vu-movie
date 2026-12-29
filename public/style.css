@@ -130,6 +130,14 @@ pre{background:#080c13;border:1px solid var(--line);border-radius:10px;padding:1
 
 /* ---- series picker: season cards + episode pills (Selected title pane) ---- */
 .series-picker{margin-top:10px;border-top:1px dashed var(--line);padding-top:10px}
+/* The Selected-title pane scrolls on its own when a series with many
+   seasons (picker cards + per-episode groups + formats) makes it taller
+   than the viewport: the seasons stay readable instead of pushing the
+   page into a wall of text. The page itself keeps its scroll on mobile. */
+.sel-pane{max-height:calc(100vh - 150px);overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable}
+.sel-pane::-webkit-scrollbar{width:10px}
+.sel-pane::-webkit-scrollbar-thumb{background:var(--line);border-radius:6px}
+@media(max-width:1000px){.sel-pane{max-height:none;overflow:visible}}
 .series-picker-head{display:flex;align-items:center;gap:6px;margin-bottom:8px;font-size:12.5px}
 .series-picker-head b{font-size:12px;text-transform:uppercase;letter-spacing:.6px;color:var(--mut)}
 .season-cards{display:flex;flex-direction:column;gap:8px;max-height:320px;overflow:auto;padding-right:2px}

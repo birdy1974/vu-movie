@@ -13,7 +13,7 @@ import {
   buildSearchRequest, mapSearchResults, loginWithHostFailover, requestHostPool, retryDelayMs,
   classifyFetchError, HOST_POOL, getHostPool,
   h5ClientToken, tokenFromXUser, mapH5SearchResults, releasesFromH5Streams, transportMode,
-  H5_API_BASES, H5_SITE_BASES,
+  H5_API_BASES, H5_SITE_BASES, resetViewerPreference,
 } from '../src/scrapers/moviebox.js';
 
 test('canonicalUrl sorts query parameters like the reference client', () => {
@@ -466,4 +466,66 @@ test('transport selection honours MOVIEBOX_TRANSPORT and defaults to auto', () =
   // The web BFF lives on hosts that are not the filtered api* edge.
   assert.deepEqual(H5_API_BASES, ['https://h5-api.aoneroom.com']);
   assert.ok(H5_SITE_BASES.every((base) => !base.includes('aoneroom')), 'site mirrors are ordinary website domains');
+});
+
+test('the viewer-address sweep falls back to the withheld address on an all-host 403, and the choice sticks', async () => {
+  resetViewerPreference();
+  const seen = [];
+  const outcome = await loginWithHostFailover({
+    hosts: ['api-a', 'api-b'],
+    requestHost: async (host, index, hop, viewerAddress) => {
+      seen.push({ host, viewerAddress });
+      if (viewerAddress === null) return { ok: false, status: 403, error: 'forbidden' };
+      return { ok: true, status: 200, data: { data: { token: 'visitor-token', uid: 'u-1' } } };
+    },
+  });
+  assert.equal(outcome.ok, true);
+  // First sweep: no viewer address. All-403 → second sweep with the withheld address.
+  assert.deepEqual(seen.map((s) => s.viewerAddress), [null, null, '0.0.0.0:443']);
+  assert.equal(outcome.result.session.token, 'visitor-token');
+
+  // The successful configuration is remembered: the next sweep tries the
+  // withheld address first.
+  const seen2 = [];
+  const outcome2 = await loginWithHostFailover({
+    hosts: ['api-a'],
+    requestHost: async (host, index, hop, viewerAddress) => {
+      seen2.push(viewerAddress);
+      return { ok: true, status: 200, data: { data: { token: 'visitor-token-2', uid: 'u-2' } } };
+    },
+  });
+  assert.equal(outcome2.ok, true);
+  assert.deepEqual(seen2, ['0.0.0.0:443']);
+  resetViewerPreference();
+});
+
+test('a non-403 sweep failure does not trigger the viewer-address retry', async () => {
+  resetViewerPreference();
+  const seen = [];
+  const outcome = await loginWithHostFailover({
+    hosts: ['api-a'],
+    requestHost: async (host, index, hop, viewerAddress) => {
+      seen.push(viewerAddress);
+      return { ok: false, status: 503, error: 'unavailable' };
+    },
+  });
+  assert.equal(outcome.ok, false);
+  assert.deepEqual(seen, [null], 'a 503 is a host problem, not a viewer-address problem');
+  resetViewerPreference();
+});
+
+test('redirect responses are treated as host failures, not followed', async () => {
+  resetViewerPreference();
+  const attempted = [];
+  const outcome = await loginWithHostFailover({
+    hosts: ['api-a', 'api-b'],
+    requestHost: async (host, index, hop, viewerAddress) => {
+      attempted.push(host);
+      if (host === 'api-a') return { ok: false, status: 302, error: 'redirect' };
+      return { ok: true, status: 200, data: { data: { token: 'visitor-token', uid: 'u-1' } } };
+    },
+  });
+  assert.deepEqual(attempted, ['api-a', 'api-b'], 'a redirect advances the pool like any other host failure');
+  assert.equal(outcome.ok, true);
+  resetViewerPreference();
 });

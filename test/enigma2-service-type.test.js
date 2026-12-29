@@ -287,8 +287,11 @@ test('binding a Matroska template to the Enigma2 output is reported at save time
   await requestJson(base, '/playlist/items', { method: 'POST', body: { streamIds: [streamId] } });
   const preview = await requestJson(base, '/playlist/enigma2', { method: 'POST', body: {} });
   assert.equal(preview.response.status, 200);
-  assert.equal(preview.json.bouquet.serviceType, 4097);
-  assert.equal(preview.json.bouquet.player, 'Enigma2 built-in (GStreamer)');
+  // The preview carries both bouquets: the movie one and the (empty) series one.
+  assert.equal(preview.json.movie.serviceType, 4097);
+  assert.equal(preview.json.movie.player, 'Enigma2 built-in (GStreamer)');
+  assert.match(preview.json.movie.text, /#NAME vu-movie \(TV\)/);
+  assert.match(preview.json.series.text, /#NAME vu-series \(TV\)/);
   assert.equal(preview.json.warnings.length, 1);
   assert.match(preview.json.warnings[0], /Kraken/);
   assert.match(preview.json.warnings[0], /Matroska/);
@@ -297,8 +300,8 @@ test('binding a Matroska template to the Enigma2 output is reported at save time
   // disappears instead of nagging about a working setup.
   config.saveConfig({ enigma2: { serviceType: 5002 } });
   const exteplayerPreview = await requestJson(base, '/playlist/enigma2', { method: 'POST', body: {} });
-  assert.equal(exteplayerPreview.json.bouquet.serviceType, 5002);
-  assert.match(exteplayerPreview.json.bouquet.text, /#SERVICE 5002:0:1:/);
+  assert.equal(exteplayerPreview.json.movie.serviceType, 5002);
+  assert.match(exteplayerPreview.json.movie.text, /#SERVICE 5002:0:1:/);
   assert.deepEqual(exteplayerPreview.json.warnings, []);
 
   // The Settings UI lists the same four choices the server validates.

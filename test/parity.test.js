@@ -82,18 +82,32 @@ test('every signed request carries the reference header set, and the shared iden
     assert.equal(h.connection, 'keep-alive');
     assert.match(h['x-forwarded-for'], /^(\d{1,3}\.){3}\d{1,3}$/);
     assertionsForClientInfo(JSON.parse(h['x-client-info']));
+    // Reference parity: every signed request carries a fresh `x-client-build`
+    // header (`<stamp>.<hash>`) and the same tag injected into `x-client-info`
+    // under the `X-Client-Build` key. The tag is per-request (timestamp + random
+    // part), so only the *device identity* is stable across requests, not the
+    // full JSON string.
+    assert.match(h['x-client-build'], /^\d{17,19}\.[0-9a-f]{32}$/, 'x-client-build = <stamp>.<md5>');
+    const info = JSON.parse(h['x-client-info']);
+    assert.equal(info['X-Client-Build'], h['x-client-build'], 'the tag in x-client-info matches the header');
+    const [stamp, hash] = h['x-client-build'].split('.');
+    assert.equal(hash, crypto.createHash('md5').update(`03d4b741632d136bc23e2de4c6adcdb7712f1980b619c183221801730bbd0410oneroom${stamp}`).digest('hex'));
   }
   assert.equal(login.headers.authorization, undefined, 'visitor-login is unauthenticated');
   assert.equal(search.headers.authorization, 'Bearer visitor-token');
-  // The identity must not change between requests (that is what an anti-abuse
-  // edge fingerprints); the signatures must.
-  assert.equal(search.headers['x-client-info'], login.headers['x-client-info']);
+  // The device identity must not change between requests (that is what an
+  // anti-abuse edge fingerprints); the signatures and the per-request build
+  // tag must. Compare the client-info *without* the build tag.
+  const identityOf = (h) => { const o = JSON.parse(h['x-client-info']); delete o['X-Client-Build']; return JSON.stringify(o); };
+  assert.equal(identityOf(search.headers), identityOf(login.headers));
   assert.equal(search.headers['user-agent'], login.headers['user-agent']);
   assert.equal(search.headers['x-forwarded-for'], login.headers['x-forwarded-for']);
-  assert.equal(second.headers['x-client-info'], login.headers['x-client-info'],
+  assert.equal(identityOf(second.headers), identityOf(login.headers),
     'the fingerprint is reused for the whole session, not regenerated per request');
   assert.equal(second.headers['user-agent'], search.headers['user-agent']);
   assert.equal(second.headers['x-forwarded-for'], search.headers['x-forwarded-for']);
+  // The build tags are fresh per request (that is what the reference client does).
+  assert.notEqual(second.headers['x-client-build'], search.headers['x-client-build']);
   // And the body is the reference search payload.
   assert.deepEqual(JSON.parse(search.body), { keyword: 'wire test', page: 1, perPage: 1, subjectType: 0 });
   assert.equal(login.body, '{}');
