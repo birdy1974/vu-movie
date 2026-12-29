@@ -900,7 +900,11 @@ export function buildTemplateCommand(rawOptions = {}, {
   // --- stream mapping ------------------------------------------------------
   tokens.push('-map', '0:v:0');
   if (o.audio_codec === 'none') tokens.push('-an');
-  else tokens.push('-map', '0:a:0?');
+  // Map EVERY audio track (`0:a?`, not `0:a:0?`): a title that carries
+  // multiple audio streams (e.g. English AAC + Dutch AC-3) keeps all of
+  // them in the output so the player can switch. The `?` keeps the map
+  // optional, so a source that truly has no audio does not fail the run.
+  else tokens.push('-map', '0:a?');
   if (active.subs !== 'drop') tokens.push('-map', '0:s?');
   tokens.push('-dn');
   if (active.subs === 'drop') tokens.push('-sn');

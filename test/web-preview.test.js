@@ -49,6 +49,15 @@ const buildArgs = (profile, probe) => buildFfmpegArgs({
   output: { container: 'mpegts', target: 'pipe:1' },
 });
 
+/** The values of every `-map` row that targets the source's audio streams. */
+const collectAudioMaps = (args) => {
+  const maps = [];
+  for (let i = 0; i < args.length; i += 1) {
+    if (args[i] === '-map' && String(args[i + 1] || '').startsWith('0:a')) maps.push(args[i + 1]);
+  }
+  return maps;
+};
+
 test('codec families map ffprobe names and browser families to one vocabulary', () => {
   assert.equal(videoFamily('h264'), 'avc1');
   assert.equal(videoFamily('AVC1'), 'avc1');
@@ -159,6 +168,70 @@ test('a client that reports nothing gets the safe transcode, never a blind remux
   const unknown = decideWebProfile({ probe: null, videoCodecs: ['avc1'], audioCodecs: ['mp4a'] });
   assert.equal(unknown.decisions.copy, false);
   assert.match(unknown.decisions.reasons.join(' '), /no probe result/);
+  // A missing probe is NOT proof of a silent source: the audio must be kept
+  // (transcoded to AAC), never dropped with `-an`. Regression: every stream
+  // saved without a probe used to play back with no sound at all.
+  assert.equal(unknown.decisions.audio.action, 'transcode');
+  assert.equal(unknown.decisions.audio.target, 'aac');
+  assert.equal(unknown.profile.audioCodec, 'aac');
+  assert.equal(unknown.profile.mode, 'auto');
+});
+
+test('every audio track is mapped: copy when the browser plays all of them', () => {
+  // A title with two audio tracks (English AAC + Dutch AC-3) and a browser
+  // that decodes both: the output keeps BOTH tracks (the builder maps `0:a?`,
+  // not `0:a:0?`), and the copy decision covers every track.
+  const probe = {
+    container: 'matroska,webm',
+    durationSec: 7200,
+    video: { codec: 'h264', width: 1920, height: 1080, fps: 23.976 },
+    audio: [
+      { codec: 'aac', channels: 2, language: 'eng' },
+      { codec: 'ac3', channels: 6, language: 'nld' },
+    ],
+    subtitles: [],
+  };
+  const { profile, decisions } = decideWebProfile({
+    probe, videoCodecs: ['avc1'], audioCodecs: ['mp4a', 'ac-3'],
+  });
+  assert.equal(decisions.audio.tracks, 2);
+  assert.equal(decisions.audio.action, 'copy');
+  assert.equal(decisions.copy, true);
+  assert.equal(profile.mode, 'copy');
+
+  // The built command maps all audio tracks, not just the first.
+  const args = buildArgs(profile, probe);
+  const audioMaps = collectAudioMaps(args);
+  assert.deepEqual(audioMaps, ['0:a?'], 'all audio tracks are mapped');
+});
+
+test('one unplayable audio track forces every audio track to transcode', () => {
+  // The browser plays AAC but not AC-3: copying would produce a track the
+  // player cannot decode, so the whole audio (all tracks) transcodes to AAC.
+  const probe = {
+    container: 'matroska,webm',
+    durationSec: 7200,
+    video: { codec: 'h264', width: 1920, height: 1080, fps: 23.976 },
+    audio: [
+      { codec: 'aac', channels: 2, language: 'eng' },
+      { codec: 'ac3', channels: 6, language: 'nld' },
+    ],
+    subtitles: [],
+  };
+  const { profile, decisions } = decideWebProfile({
+    probe, videoCodecs: ['avc1'], audioCodecs: ['mp4a'],
+  });
+  assert.equal(decisions.audio.tracks, 2);
+  assert.equal(decisions.audio.action, 'transcode');
+  assert.equal(decisions.audio.target, 'aac');
+  assert.equal(decisions.copy, false);
+  assert.ok(decisions.reasons.some((r) => /cannot play ac3/.test(r)));
+  assert.equal(profile.audioCodec, 'aac');
+
+  const args = buildArgs(profile, probe);
+  const audioMaps = collectAudioMaps(args);
+  assert.deepEqual(audioMaps, ['0:a?'], 'all audio tracks are still mapped');
+  assert.equal(args[args.indexOf('-c:a') + 1], 'aac');
 });
 
 test('the web profile overwrites the item template — that is the relay merge order', () => {

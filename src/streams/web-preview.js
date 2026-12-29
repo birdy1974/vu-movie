@@ -90,12 +90,12 @@ export function supportsFamily(families, codec) {
 }
 
 /**
- * The streams a `-sn`-style output keeps: the first video and first audio track
- * (this mirrors the guided builder's `-map 0:v:0 -map 0:a:0?`).
+ * The streams a `-sn`-style output keeps: the first video track and ALL audio
+ * tracks (this mirrors the guided builder's `-map 0:v:0 -map 0:a?`).
  */
 function firstTracks(probe = {}) {
   const video = probe?.video || null;
-  const audio = Array.isArray(probe?.audio) ? probe.audio[0] : probe?.audio || null;
+  const audio = Array.isArray(probe?.audio) ? probe.audio : (probe?.audio ? [probe.audio] : []);
   return { video, audio };
 }
 
@@ -114,20 +114,36 @@ function firstTracks(probe = {}) {
 export function decideWebProfile({ probe = {}, videoCodecs = [], audioCodecs = [], reported = true } = {}) {
   const video = parseCodecList(videoCodecs);
   const audio = parseCodecList(audioCodecs);
-  const { video: sourceVideo, audio: sourceAudio } = firstTracks(probe);
+  const { video: sourceVideo, audio: sourceAudios } = firstTracks(probe);
   const videoCodec = sourceVideo?.codec || null;
-  const audioCodec = sourceAudio?.codec || null;
+  // The first audio track drives the label/description; every track is mapped
+  // to the output, so the copy decision has to cover all of them.
+  const audioCodec = sourceAudios[0]?.codec || null;
 
   const videoFamilyName = videoFamily(videoCodec);
   const audioFamilyName = audioFamily(audioCodec);
-  const hasAudio = Boolean(sourceAudio) || probe?.hasAudio === true;
+  // A probe that never ran (probe() returned null — ffprobe failed, timed out,
+  // or the stream was saved without one) tells us nothing about the audio.
+  // The source almost certainly carries sound, so a missing probe must NOT be
+  // read as "this stream is silent": keep the audio track (transcoded to AAC)
+  // instead of dropping it. Only a probe that actually ran and found no audio
+  // tracks justifies a silent output.
+  const probeRan = Boolean(probe);
+  const hasAudio = sourceAudios.length > 0 || !probeRan;
   // A browser that reported nothing at all is not “supports everything”: treat
   // it as unknown and transcode, so the preview plays instead of failing with a
   // demuxer error the operator has to decode.
   const videoKnown = Boolean(videoCodec) && reported;
   const audioKnown = (!hasAudio && !audioCodec) || (Boolean(audioCodec) && reported);
   const videoSupported = videoKnown && videoFamilyName === WEB_REMUX_VIDEO && video.has(WEB_REMUX_VIDEO);
-  const audioSupported = !hasAudio || (audioKnown && audioFamilyName && audio.has(audioFamilyName));
+  // Copy is all-or-nothing across the audio tracks: the builder maps every
+  // audio stream, so one track the browser cannot decode forces the whole
+  // audio (and, with it, the video) through the encoder.
+  const audioSupported = !hasAudio
+    || (audioKnown && sourceAudios.every((t) => {
+      const family = audioFamily(t?.codec);
+      return family && audio.has(family);
+    }));
   // All or nothing: the guided builder re-encodes the whole output as soon as
   // one track needs it, so a browser that cannot decode the source's audio also
   // costs the video copy (documented, and still cheaper than a dead preview).
@@ -140,7 +156,13 @@ export function decideWebProfile({ probe = {}, videoCodecs = [], audioCodecs = [
   else if (videoFamilyName !== WEB_REMUX_VIDEO) reasons.push(`${videoCodec} would need transcoding: mpegts.js only transmuxes H.264 reliably`);
   if (hasAudio) {
     if (!audioCodec) reasons.push('the stream has no probe result, so its audio codec is unknown');
-    else if (!audioFamilyName || !audio.has(audioFamilyName)) reasons.push(`the browser cannot play ${audioCodec} audio (needs ${audioFamilyName || '?'} support)`);
+    else {
+      const unsupported = sourceAudios.find((t) => {
+        const family = audioFamily(t?.codec);
+        return !family || !audio.has(family);
+      });
+      if (unsupported) reasons.push(`the browser cannot play ${unsupported.codec} audio (needs ${audioFamily(unsupported.codec) || '?'} support)`);
+    }
   }
   reasons.push('subtitles are dropped for the web player');
 
@@ -157,6 +179,9 @@ export function decideWebProfile({ probe = {}, videoCodecs = [], audioCodecs = [
     },
     audio: {
       source: audioCodec, family: audioFamilyName, supported: hasAudio ? Boolean(audioSupported) : true,
+      // How many audio tracks the probe found (all of them are mapped to the
+      // output; `source` above is only the first, for display).
+      tracks: sourceAudios.length,
       // Copy only in a full remux; if the video is re-encoded the audio goes
       // through the same encode (the builder has one transcode switch).
       action: !hasAudio ? 'none' : copy ? 'copy' : 'transcode',
