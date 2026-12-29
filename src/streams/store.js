@@ -136,6 +136,68 @@ export function resolutionFor(stream) {
   });
 }
 
+/** ffprobe codec names → the short uppercase labels operators recognise. */
+const AUDIO_CODEC_NAMES = {
+  aac: 'AAC', ac3: 'AC-3', eac3: 'E-AC-3', mp3: 'MP3', mp2: 'MP2',
+  opus: 'Opus', flac: 'FLAC', vorbis: 'Vorbis', alac: 'ALAC',
+  dts: 'DTS', dca: 'DTS', truehd: 'TrueHD',
+};
+
+/** The ffprobe codec → its display name ('' when the codec is not mapped). */
+function audioCodecName(codec) {
+  const name = String(codec || '').trim().toLowerCase();
+  if (!name) return '';
+  if (name.startsWith('pcm_')) return 'PCM';
+  return AUDIO_CODEC_NAMES[name] || '';
+}
+
+/** Channel count (or the ffprobe channel layout) → the label a player shows. */
+function audioChannelName(track) {
+  const count = Number(track?.channels);
+  if (count === 6) return '5.1';
+  if (count === 8) return '7.1';
+  if (count === 2) return 'Stereo';
+  if (count === 1) return 'Mono';
+  const layout = String(track?.channelLayout || '').trim();
+  if (layout) return layout.charAt(0).toUpperCase() + layout.slice(1);
+  return count > 0 ? `${count}ch` : '';
+}
+
+/** The audio tag ("nl", "eng", "nl-nl") → a short uppercase tag. */
+function audioLanguageName(language) {
+  const tag = String(language || '').split('-')[0].trim().toUpperCase();
+  if (!tag || tag === 'UND') return '';
+  return tag.slice(0, 3);
+}
+
+/**
+ * The audio of a stream as one human-readable label, e.g. "AC-3 5.1 (NL)",
+ * "5.1" or "AAC Stereo (EN) + AC-3 5.1". Empty when the probe knows no audio
+ * (or only tracks whose fields are all unmappable).
+ *
+ * The relay plays the first audio track, but the playlist and the bouquet list
+ * every track the probe found, so the operator sees what a title actually
+ * carries — a film with a second audio track says so on the box.
+ */
+export function audioLabelFor(stream) {
+  const audio = stream?.upstream?.probe?.audio;
+  if (!audio) return '';
+  const tracks = Array.isArray(audio) ? audio : [audio];
+  const labels = [];
+  for (const track of tracks) {
+    if (!track || typeof track !== 'object') continue;
+    const parts = [];
+    const codec = audioCodecName(track.codec);
+    if (codec) parts.push(codec);
+    const channels = audioChannelName(track);
+    if (channels) parts.push(channels);
+    const language = audioLanguageName(track.language);
+    if (language) parts.push(`(${language})`);
+    if (parts.length) labels.push(parts.join(' '));
+  }
+  return [...new Set(labels)].join(' + ');
+}
+
 /**
  * The expiry that applies to a stream's token, or null when it never expires.
  * A token lifetime of 0 (the default, "never expires") ignores the date stored
@@ -410,4 +472,4 @@ export function slugify(text) {
     .slice(0, 70) || 'stream';
 }
 
-export default { createStream, getStream, listStreams, removeStream, sweepEphemeralStreams, urlsFor, slugify, tokenExpiresAt, setUpstreamDuration, resolutionFor, EPHEMERAL_TTL_MINUTES };
+export default { createStream, getStream, listStreams, removeStream, sweepEphemeralStreams, urlsFor, slugify, tokenExpiresAt, setUpstreamDuration, resolutionFor, audioLabelFor, EPHEMERAL_TTL_MINUTES };

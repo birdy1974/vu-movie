@@ -148,4 +148,29 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.status()['state'], 'waiting')
         self.assertFalse(self.importer.running)
 
+    def test_markers_layout_does_not_count_as_changed(self):
+        # The "markers" series layout writes 1:64 marker lines into the main
+        # bouquet file. Markers are not services (no SID/TSID/ONID of their
+        # own): they must not be counted as EPG identities, or every import
+        # sees the bouquet as changed since the push and refuses to run.
+        movie = '5002:0:1:0001:0000:0000:0:0:0:0:http%3a//nas/movie:Movie'
+        with open(os.path.join(self.tmp.name, 'userbouquet.vu-movie.tv'), 'w') as f:
+            f.write('#NAME vu-movie (TV)\n')
+            f.write('#SERVICE 1:64:0:0:0:0:0:0:0:0::The Wire\n')
+            f.write('#DESCRIPTION The Wire\n')
+            f.write('#SERVICE 1:64:0:0:0:0:0:0:0:0::The Wire - Season 1\n')
+            f.write('#DESCRIPTION The Wire - Season 1\n')
+            f.write('#SERVICE ' + movie + '\n')
+            f.write('#DESCRIPTION Movie\n')
+        with open(bridge.DATA, 'w') as f:
+            json.dump({'version': 1, 'requestId': 'markers', 'bouquetFile': 'userbouquet.vu-movie.tv',
+                       'items': [{'id': 'm', 'ref': movie, 'title': 'Movie', 'plot': 'p'}]}, f)
+        with open(bridge.REQUEST, 'w') as f: json.dump({'id': 'markers'}, f)
+        self.worker.tick()
+        self.assertEqual(self.status()['state'], 'importing', self.status())
+        self.assertTrue(self.importer.running)
+        # And the marker identities are not treated as services anywhere.
+        self.assertIsNone(bridge.epg_identity('1:64:0:0:0:0:0:0:0:0::The Wire'))
+        self.assertIsNone(bridge.epg_identity('1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "x.tv" ORDER BY bouquet'))
+
 if __name__ == '__main__': unittest.main()

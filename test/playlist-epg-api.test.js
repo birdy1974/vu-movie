@@ -55,6 +55,12 @@ test('playlist API keeps bouquet success separate from an EPG installation failu
   assert.equal(result.epg.state, 'error');
   assert.match(result.epg.message, /EPG installation needs FTP/);
   assert.match(fs.readFileSync(path.join(boxDir, 'userbouquet.vu-movie.tv'), 'utf8'), /5002:0:1:/);
+  // The push answers with the bundle of both bouquets: the UI reads the total
+  // from `count` and the file/player fields from the movie bouquet.
+  assert.equal(result.bouquet.count, 1);
+  assert.equal(result.bouquet.movie.fileName, 'userbouquet.vu-movie.tv');
+  assert.equal(result.bouquet.movie.serviceType, 5002);
+  assert.equal(result.bouquet.movie.player, 'ServiceApp exteplayer3');
 });
 
 test('bouquet + EPG pushes cannot interleave, and a failure does not block later pushes', async () => {

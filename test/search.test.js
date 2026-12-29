@@ -272,10 +272,10 @@ test('Overlook recipe uses its JSON search endpoint and maps results into detail
 });
 
 test('updated browser source recipes use their active query-string search routes', () => {
-  assert.equal(getSource('cinevo').search.url, 'https://cinevo.nl/search?q={query}');
+  assert.equal(getSource('cinevo').search.url, 'https://cinevo.us/search?q={query}');
   assert.equal(getSource('flixhub').search.url, 'https://flixhub.studio/search?q={query}');
   assert.equal(getSource('redflix').search.url, 'https://redflix.club/browse?q={query}');
-  assert.equal(getSource('flex1').search.url, 'https://www.1flex.org/search?q={query}');
+  assert.equal(getSource('flex1').search.url, 'https://www.1flow.st/search?q={query}');
   assert.equal(getSource('cinezo').search.url, 'https://cinezo.st/search?q={query}');
 });
 

@@ -111,7 +111,7 @@ export function bouquetRefLine(fileName) {
  * @param {object} o
  * @param {string} o.name      bouquet name ("vu-movie")
  * @param {number} o.serviceType  4097 | 5001 | 5002 | 1 — picks the box's player
- * @param {object[]} o.entries [{ title, url, description, poster, subtitle, series, season, episode }]
+ * @param {object[]} o.entries [{ title, url, description, poster, subtitle, series, season, episode, audio }]
  * @param {string} o.layout    'seasons' (default) | 'markers'
  *
  * Movies are one `#SERVICE` + `#DESCRIPTION` each, in playlist order.
@@ -158,8 +158,13 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
     count += 1;
   };
   const marker = (target, label) => { target.lines.push(...markerLines(label)); markers += 1; };
-  const movieLabel = (entry) => entry.label || `${entry.title}${entry.year ? ` (${entry.year})` : ''}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
-  const episodeLabel = (show, season, entry) => entry.label || `${show} ${episodeCode(season, entry.episode)}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`;
+  // The audio channels the probe found (e.g. "AC-3 5.1 (NL)") ride every
+  // entry's label as a trailing bracket, after the subtitle one. A custom
+  // `label` (callers that bring their own text) gets the audio appended too:
+  // the channels are metadata about the entry, not part of its title.
+  const audioSuffix = (entry) => entry.audio ? ` [${entry.audio}]` : '';
+  const movieLabel = (entry) => `${entry.label || `${entry.title}${entry.year ? ` (${entry.year})` : ''}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`}${audioSuffix(entry)}`;
+  const episodeLabel = (show, season, entry) => `${entry.label || `${show} ${episodeCode(season, entry.episode)}${entry.subtitle ? ` [${entry.subtitle}]` : ''}`}${audioSuffix(entry)}`;
   // Episodes oldest first (S01E01 on top), and seasons oldest first — the
   // Map iteration order is the order the episodes were added to the playlist,
   // which is not the order the box should read them in.

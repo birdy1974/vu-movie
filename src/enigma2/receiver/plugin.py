@@ -62,7 +62,11 @@ def refresh_xml(data, now):
 
 def epg_identity(ref):
     parts = ref.split(':')
-    if len(parts) < 10 or parts[1] == '7':
+    # Bouquet references (1:7:…) and the 1:64 markers the "markers" series
+    # layout writes are not services: they carry no SID/TSID/ONID of their
+    # own and must not be counted as EPG identities. A marker would otherwise
+    # parse as (0, 0, 0) and make the bouquet look changed at every import.
+    if len(parts) < 10 or parts[1] in ('7', '64'):
         return None
     try:
         return tuple(int(value, 16) for value in parts[3:6])
