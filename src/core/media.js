@@ -1362,6 +1362,40 @@ export function buildFfmpegTemplateArgs({ template, source, profile = {}, mode =
     if (inserts.length) args.splice(args.length - 1, 0, ...inserts);
   }
 
+  // --- never drop audio silently ----------------------------------------
+  // A hand-written template that curates its own `-map` rows (say `-map 0:v:0`
+  // plus the operator's subtitle map) used to lose audio whenever the author
+  // forgot to also write `-map 0:a?`: the muxed output then carried video +
+  // subtitle but no audio track, and the receiver played in silence — the
+  // symptom reads as "still no audio / sound" while the picture is fine. The
+  // guided builder always maps `-map 0:a?`, so the template path gets the same
+  // safety: when the template selects video but no audio and has not opted out
+  // (`-an`), audio is mapped automatically. A map of the whole input
+  // (`-map 0`, `-map 0:1`, `-map 0,1`) is assumed to already include audio and
+  // is left alone, as is any template that maps audio explicitly (incl. from a
+  // second input).
+  {
+    const hasAn = args.includes('-an');
+    let mapsVideo = false;
+    let mapsAudio = false;
+    let mapsWholeInput0 = false;
+    for (let i = 0; i < args.length; i += 1) {
+      let spec = null;
+      if (args[i] === '-map') spec = String(args[i + 1] || '');
+      else if (/^-map[=:]/.test(args[i])) spec = args[i].replace(/^-map[=:]/, '');
+      if (spec === null) continue;
+      const s = spec.trim();
+      if (/^0:a/i.test(s)) mapsAudio = true;
+      else if (/^0:v/i.test(s)) mapsVideo = true;
+      else if (/^0(:[0-9]+)?$/i.test(s) || /^0,/i.test(s) || /,0(,|$)/i.test(s)) mapsWholeInput0 = true;
+    }
+    if (mapsVideo && !mapsAudio && !mapsWholeInput0 && !hasAn) {
+      // Splice ahead of the output target (always the last argv) so the map is
+      // not orphaned after it — the same slot the subtitle/header logic uses.
+      args.splice(args.length - 1, 0, '-map', '0:a?');
+    }
+  }
+
   if (mode === 'live') {
     const outputIndex = args.length - 1;
     const progress = [];
