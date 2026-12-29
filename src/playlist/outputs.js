@@ -292,6 +292,7 @@ function playerItem(entry, index, baseUrl) {
     resolution: store.resolutionFor(stream),
     videoCodec: probe?.video?.codec || null,
     audioCodec: (Array.isArray(probe?.audio) ? probe.audio[0]?.codec : probe?.audio?.codec) || null,
+    audio: store.audioLabelFor(stream) || null,
     durationSec: Number(probe?.durationSec) || Number(stream.upstream?.durationSec) || null,
     subtitle: stream.profile?.subtitlePath
       ? { attached: true, language: stream.profile?.subtitleLanguage || '' }
@@ -351,6 +352,7 @@ router.get('/pl/:token/:file', async (req, res) => {
           resolution: store.resolutionFor(entry.stream),
           template: entry.templateId || entry.stream.profile?.ffmpegTemplateName || null,
           subtitle: entry.stream.profile?.subtitlePath || null,
+          audio: store.audioLabelFor(entry.stream) || null,
           poster: entry.stream.poster || null,
           url: playlist.zapRelayUrl(entry.stream, baseUrl, 'playlist'),
           urls: { ts: urls.ts, web: urls.web, mkv: urls.mkv, hls: urls.hls, playlist: urls.playlist, watch: urls.watch },

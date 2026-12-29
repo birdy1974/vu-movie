@@ -1012,9 +1012,13 @@ function bouquetEntries(streams, baseUrl) {
     // receiver request lands on the `enigma2` template slot instead of the
     // generic VLC/.ts slot.
     const url = store.urlsFor(s, baseUrl).forBox;
+    // The audio channels the probe found, shown in the description and
+    // carried through to the service label by buildBouquet (`audio` field).
+    const audio = store.audioLabelFor(s);
     return {
       title: s.title, year: s.year, url,
-      description: `${s.title}${s.year ? ` (${s.year})` : ''} — ${store.resolutionFor(s) || s.upstream?.quality || s.quality || 'source'}`,
+      description: `${s.title}${s.year ? ` (${s.year})` : ''} — ${store.resolutionFor(s) || s.upstream?.quality || s.quality || 'source'}${audio ? ` · ${audio}` : ''}`,
+      audio: audio || undefined,
       subtitle: s.profile?.subtitles && s.profile.subtitles !== 'none' ? (s.profile.subtitleLanguage || '').slice(0, 3) : null,
       season: s.upstream?.season || null,
       series: s.title,
@@ -1345,6 +1349,7 @@ router.post('/streams/:id/playlist', wrap(async (req, res) => {
       quality: store.resolutionFor(s) || s.upstream?.quality,
       group: 'vu-movie',
       subtitle: req.body?.subtitlePath || undefined,
+      audio: store.audioLabelFor(s) || undefined,
     };
   }), { name: 'vu-movie' });
   if (req.body?.save) {

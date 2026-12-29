@@ -3756,8 +3756,15 @@ async function refreshStream(announce = false) {
 
 async function refreshBouquetPreview() {
   try {
+    // The preview endpoint answers with the two built bouquets at the top
+    // level (movie + series); `data.bouquet` is the plain bundle of both
+    // ({ count, warnings, … }) and carries none of the display fields.
     const data = await api('/api/playlist/enigma2', { method: 'POST', body: {}, silent: true });
-    const bouquet = data.bouquet || data;
+    const movie = data.movie || {};
+    const series = data.series || {};
+    // Show the bouquet that actually has entries (an all-series playlist has
+    // an empty movie bouquet).
+    const bouquet = movie.entries ? movie : series;
     $('#e2-preview').textContent = bouquet.fullText || bouquet.text || '—';
     $('#e2-file').textContent = (bouquet.children || []).length
       ? `${bouquet.fileName || 'userbouquet.vu-movie.tv'} + ${bouquet.children.length} season bouquet${bouquet.children.length === 1 ? '' : 's'}`
@@ -3804,8 +3811,10 @@ async function pushBouquet({ dryRun = false } = {}) {
     const data = await api('/api/playlist/enigma2', { method: 'POST', body: { action: 'push', dryRun }, silent: true });
     const lines = [
       dryRun ? '✓ dry run — nothing was written to the receiver' : (data.ok ? '✓ bouquet pushed to the receiver' : '✗ push failed'),
-      `entries: ${data.bouquet?.entries ?? '—'} · file: ${data.bouquet?.fileName || '—'}`,
-      `service type: ${data.bouquet?.serviceType ?? '—'} · player: ${data.bouquet?.player || 'unknown'}`,
+      // The push answers with the bundle of both bouquets (`bouquet.count` is
+      // the total); the file/player fields live on the movie bouquet.
+      `entries: ${data.bouquet?.count ?? '—'} · file: ${data.bouquet?.movie?.fileName || '—'}`,
+      `service type: ${data.bouquet?.movie?.serviceType ?? '—'} · player: ${data.bouquet?.movie?.player || 'unknown'}`,
       // A container the box's player cannot demux is worth more than the
       // "pushed" line: the entries are on the receiver and will not play.
       ...(data.warnings || []).map((warning) => `⚠ ${warning}`),
@@ -3814,7 +3823,7 @@ async function pushBouquet({ dryRun = false } = {}) {
       data.epg ? `EPG: ${data.epg.message}` : '',
       data.reload ? `reload: ${data.reload.ok ? 'ok' : data.reload.error || 'failed'}` : '',
     ].filter(Boolean);
-    if (log) log.textContent = lines.join('\n') + ((data.bouquet?.fullText || data.bouquet?.text) ? `\n\n${(data.bouquet.fullText || data.bouquet.text).slice(0, 4000)}` : '');
+    if (log) log.textContent = lines.join('\n') + ((data.movie?.bouquet?.fullText || data.series?.bouquet?.fullText) ? `\n\n${(data.movie?.bouquet?.fullText || data.series?.bouquet?.fullText).slice(0, 4000)}` : '');
     const warned = (data.warnings || []).length;
     toast(dryRun ? 'Dry run finished' : (data.ok ? 'Bouquet pushed' : `Push failed: ${data.error || 'unknown error'}`),
       warned ? 'warn' : (data.ok ? 'ok' : 'err'), warned ? 12000 : 6000);
@@ -4387,7 +4396,7 @@ function wireAutoPushTools() {
     if (out) out.innerHTML = '<span class="spin"></span> Pushing the bouquet…';
     try {
       const data = await api('/api/playlist/enigma2', { method: 'POST', body: { action: 'push' }, silent: true });
-      toast(`Bouquet pushed: ${data.bouquet?.count ?? data.bouquet?.entries ?? 0} entries${data.epg?.message ? ` — ${data.epg.message}` : ''}`, 'ok', 8000);
+      toast(`Bouquet pushed: ${data.bouquet?.count ?? 0} entries${data.epg?.message ? ` — ${data.epg.message}` : ''}`, 'ok', 8000);
     } catch (error) {
       toast(`Bouquet push failed: ${error?.data?.error || error.message}`, 'err', 10000);
     } finally {
@@ -4952,7 +4961,7 @@ async function initMobile() {
     log.textContent = 'pushing…';
     try {
       const data = await api('/api/playlist/enigma2', { method: 'POST', body: { action: 'push' }, silent: true });
-      log.textContent = data.ok ? `✓ pushed ${data.bouquet?.entries ?? 0} entries (${data.transport?.via || data.transport || 'receiver'})${data.epg ? `\nEPG: ${data.epg.message}` : ''}` : `✗ ${data.error || 'push failed'}`;
+      log.textContent = data.ok ? `✓ pushed ${data.bouquet?.count ?? 0} entries (${data.transport?.via || data.transport || 'receiver'})${data.epg ? `\nEPG: ${data.epg.message}` : ''}` : `✗ ${data.error || 'push failed'}`;
       if (data.epg?.requestId) watchBouquetEpg(data.epg.requestId, log);
       if (data.epg?.state === 'error') toast(data.epg.message, 'warn', 16000);
       toast(data.ok ? 'Bouquet pushed to the box' : 'Push failed', data.ok ? 'ok' : 'err');

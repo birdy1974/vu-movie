@@ -319,6 +319,7 @@ export function createApp() {
         quality: store.resolutionFor(stream) || stream.upstream?.quality,
         group: 'vu-movie',
         subtitle: stream.profile?.subtitlePath && fs.existsSync(stream.profile.subtitlePath) ? stream.profile.subtitlePath : undefined,
+        audio: store.audioLabelFor(stream) || undefined,
       }], { name: stream.title });
       res.type(ext === 'm3u8' ? 'application/vnd.apple.mpegurl' : 'audio/x-mpegurl');
       log.info('http', `serving playlist for "${stream.title}"`, { ext });

@@ -41,21 +41,21 @@
   {
     "id": "cinevo",
     "name": "Cinevo",
-    "home": "https://cinevo.nl",
+    "home": "https://cinevo.us",
     "enabled": true,
     "match": [
-      "cinevo.nl"
+      "cinevo.us"
     ],
     "kind": "browser",
     "search": {
       "kind": "browser",
-      "url": "https://cinevo.nl/search?q={query}",
+      "url": "https://cinevo.us/search?q={query}",
       "linkPattern": "/(movie|tv|serie|watch)/"
     },
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Dutch-oriented front-end; TMDB based. Best treated with the browser sniffer."
+    "notes": "Dutch-oriented front-end; TMDB based. cinevo.nl no longer resolves (DNS dead); the site now lives at cinevo.us with the same /search?q= route and /movie/… /watch/movie/… detail links."
   },
   {
     "id": "cinejoy",
@@ -82,7 +82,7 @@
     "id": "flixhub",
     "name": "Flixhub",
     "home": "https://flixhub.studio/home",
-    "enabled": true,
+    "enabled": false,
     "match": [
       "flixhub.studio"
     ],
@@ -95,7 +95,7 @@
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Flixer clone; same farms as Overlook/1flex."
+    "notes": "DISABLED — flixhub.studio is now a Sedo parking page (no streaming content, redirects off-site to ad landers). The domain has been parked/dead since late 2026; keep the recipe so pasted flixhub.studio URLs still resolve, but do not search it."
   },
   {
     "id": "redflix",
@@ -120,22 +120,23 @@
   {
     "id": "flex1",
     "name": "1flex",
-    "home": "https://www.1flex.org/",
+    "home": "https://www.1flow.st/",
     "enabled": true,
     "match": [
+      "1flow.st",
       "1flex.org"
     ],
     "kind": "browser",
     "search": {
       "kind": "browser",
-      "url": "https://www.1flex.org/search?q={query}",
+      "url": "https://www.1flow.st/search?q={query}",
       "linkPattern": "/(movie|tv|watch)/",
       "waitMs": 15000
     },
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Flixer clone (same player farm as Overlook/Flixhub). Its search page fires an ad pop-under that navigates the tab to youtube.com a few hundred ms after domcontentloaded — the browser layer blocks the redirect and retries once in a fresh tab, which is why the wait has to outlast the first (hijacked) load."
+    "notes": "Flixer clone (same player farm as Overlook/Flixhub). 1flex.org now redirects to 1flow.st, so the recipe points at 1flow.st directly to avoid the off-site redirect that the browser layer was blocking. 1flow.st still fires an ad pop-under that navigates the tab to youtube.com a few hundred ms after domcontentloaded — the browser layer blocks the redirect and retries once in a fresh tab, which is why the wait has to outlast the first (hijacked) load."
   },
   {
     "id": "cinezo",
@@ -162,39 +163,20 @@
     "home": "https://flixer.gd/",
     "enabled": true,
     "match": [
-      "flixer.gd"
+      "flixer.gd",
+      "flixer.su"
     ],
     "kind": "browser",
     "search": {
       "kind": "browser",
       "url": "https://flixer.gd/search?q={query}",
       "linkPattern": "/(movie|film|tv|series?|watch)/",
-      "waitMs": 10000
+      "waitMs": 12000
     },
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Kept separate from Flixer.su because an exact shared redirect destination has not been confirmed."
-  },
-  {
-    "id": "flixer-su",
-    "name": "Flixer.su",
-    "home": "https://flixer.su/",
-    "enabled": true,
-    "match": [
-      "flixer.su"
-    ],
-    "kind": "browser",
-    "search": {
-      "kind": "browser",
-      "url": "https://flixer.su/search?q={query}",
-      "linkPattern": "/(movie|film|tv|series?|watch)/",
-      "waitMs": 10000
-    },
-    "resolve": {
-      "kind": "browser"
-    },
-    "notes": "Kept separate from Flixer.gd because an exact shared redirect destination has not been confirmed."
+    "notes": "Flixer.su confirmed (Dec 2026) to redirect to flixer.gd and serve the exact same search-results page, so the two entries are merged per requirements.md. The search page is a client-rendered SPA: the shell loads fast but the result cards (which link to /watch/movie/{id}) appear only after the client fetches them, so the wait has to outlast the hydration. Detail pages use /watch/movie/{id}."
   },
   {
     "id": "vidbox",
@@ -249,14 +231,14 @@
     "search": {
       "kind": "browser",
       "url": "https://moviewiser.com/search?query={query}",
-      "linkPattern": "/us/(movie|tv)/",
-      "waitMs": 8000,
+      "linkPattern": "/(us|nl)/(movie|tv)/",
+      "waitMs": 10000,
       "openMode": "home"
     },
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Discovery and streaming-availability catalogue; a title page may link to a legal streaming service rather than contain a video player."
+    "notes": "Discovery and streaming-availability catalogue; a title page may link to a legal streaming service rather than contain a video player. The site serves localised detail routes (/us/movie/… and /nl/movie/…) depending on the detected locale, so the link pattern must accept both — a /us/-only pattern drops every result when the browser is served the /nl/ locale. Detail pages use /{locale}/movie/{tmdbId} and /{locale}/tv/{tmdbId}."
   },
   {
     "id": "purehd",
@@ -276,27 +258,28 @@
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Search uses the site's /search/{title} route; movie and TV detail pages use /movie/ and /tv/."
+    "notes": "Search uses the site's /search/{title} route; movie and TV detail pages use /movie/ and /tv/. As of Dec 2026 the site is returning HTTP 522 (Cloudflare origin connection timeout) — a transient origin outage, not a recipe problem. The domain is still registered and the path-style search route is correct; the search should recover once the origin comes back. If it stays down, consider disabling the source temporarily."
   },
   {
     "id": "fmovieshd",
     "name": "FMovies HD",
-    "home": "https://fmovieshd.one/",
+    "home": "https://fmovies123.me/",
     "enabled": true,
     "match": [
+      "fmovies123.me",
       "fmovieshd.one"
     ],
     "kind": "browser",
     "search": {
       "kind": "browser",
-      "url": "https://fmovieshd.one/search/{query}",
+      "url": "https://fmovies123.me/search/{query}",
       "linkPattern": "/(movies?|serie|series|tv|watch)/",
       "waitMs": 8000
     },
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Search results use /movies/{slug}/ for films and /serie/{id}/{slug}/ for series."
+    "notes": "fmovieshd.one now redirects to fmovies123.me, so the recipe points at fmovies123.me directly to avoid the off-site redirect the browser layer was blocking. Search results use /movies/{slug}/ for films and /serie/{id}/{slug}/ for series. The FlareSolverr timeout seen in the Wildwood log is a solver-capacity issue, not a recipe problem."
   },
   {
     "id": "filmween",
@@ -338,7 +321,7 @@
     "resolve": {
       "kind": "browser"
     },
-    "notes": "The PC page links to the NetMovie app for full catalogue access; some titles may require opening the site or pasting a title URL."
+    "notes": "pc.netmovie.site is a landing page for the NetMovie/NetStream apps: the ?q= search parameter is ignored and the page always renders the home catalogue (popular/trending rows), so query-based search returns no matching title links. The actual streaming web player it links to (aaflix.alifbajwa171.workers.dev) is legally blocked (HTTP 451) from most networks. Use Open a source or paste a direct title/player URL instead of relying on search."
   },
   {
     "id": "1tube",
@@ -353,12 +336,12 @@
       "kind": "browser",
       "url": "https://www.1tube.org/search?q={query}",
       "linkPattern": "/watch/",
-      "waitMs": 8000
+      "waitMs": 12000
     },
     "resolve": {
       "kind": "browser"
     },
-    "notes": "Search results use /watch/{id} routes for movies and series."
+    "notes": "Search results use /watch/{id} routes for movies and series. The search page fires an ad pop-under that navigates the tab to youtube.com a few hundred ms after domcontentloaded — the browser layer blocks the redirect and retries once in a fresh tab, so the wait has to outlast the first (hijacked) load. The search itself works: results render with /watch/{id} links once the page hydrates."
   },
   {
     "id": "nippleflix",
@@ -380,5 +363,276 @@
       "kind": "browser"
     },
     "notes": "The site currently exposes a homepage catalogue rather than a stable public search route; use Open a source or paste a title/player URL if search returns no match."
+  },
+  {
+    "id": "flystream",
+    "name": "FlyStream",
+    "home": "https://flystream.net/",
+    "enabled": true,
+    "match": [
+      "flystream.net"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://flystream.net/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "FlyStream (P-Stream aggregator): search results are server-rendered with /movie/{id} and /tv/{id} detail links, so no extra wait is needed. Mirror domains are listed at flystream.net/domains and rotate; if the main domain starts failing, check that page for the current mirror and update match."
+  },
+  {
+    "id": "arrowtv",
+    "name": "ArrowTV",
+    "home": "https://arrowtv.net/",
+    "enabled": true,
+    "match": [
+      "arrowtv.net",
+      "arrowtv.st"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://arrowtv.net/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "ArrowTV (Cinezo-family aggregator): server-rendered search with /movie/{id} and /tv/{id} detail links. arrowtv.st is the listed mirror; cinezo.st and flikhub.net belong to the same family but are separate sources."
+  },
+  {
+    "id": "rivo",
+    "name": "RIVO",
+    "home": "https://rivo.st/",
+    "enabled": true,
+    "match": [
+      "rivo.st"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://rivo.st/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "RIVO aggregator: server-rendered search with /movie/{id}-{slug} and /tv/{id}-{slug} detail links; no extra wait needed."
+  },
+  {
+    "id": "7movies",
+    "name": "7Movies",
+    "home": "https://7movies.la/",
+    "enabled": true,
+    "match": [
+      "7movies.la",
+      "7shows.st",
+      "7movies.mn"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://7movies.la/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "7Movies aggregator: server-rendered search with /movie/{id} and /tv/{id} detail links. 7shows.st and 7movies.mn are the listed mirrors (full mirror list at 7movies.fyi)."
+  },
+  {
+    "id": "dulo",
+    "name": "dulo",
+    "home": "https://dulo.foo/",
+    "enabled": true,
+    "match": [
+      "dulo.foo"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://dulo.foo/search?q={query}",
+      "linkPattern": "/title/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "dulo aggregator: server-rendered search with /title/movie/{id}/ and /title/tv/{id}/ detail links (people use /person/{id})."
+  },
+  {
+    "id": "popcornmovies",
+    "name": "PopcornMovies",
+    "home": "https://popcornmovies.st/",
+    "enabled": true,
+    "match": [
+      "popcornmovies.st"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://popcornmovies.st/search?q={query}",
+      "linkPattern": "/(movie|tv|watch)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "PopcornMovies aggregator: server-rendered search with /movie/{id} detail links (play links use /watch/movie/{id}). bingebox.st is the same-family alternative listed by FMHY."
+  },
+  {
+    "id": "atlantic",
+    "name": "Atlantic",
+    "home": "https://atlantic.bz/",
+    "enabled": true,
+    "match": [
+      "atlantic.bz"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://atlantic.bz/search?q={query}",
+      "linkPattern": "/title/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "Atlantic aggregator: atlantic.st redirects to atlantic.bz, so the recipe points at atlantic.bz directly. Server-rendered search with /title/movie/{id} and /title/tv/{id} detail links. fprime.at is the listed same-family alternative."
+  },
+  {
+    "id": "spacedom",
+    "name": "Spacedom",
+    "home": "https://spacedom.live/",
+    "enabled": true,
+    "match": [
+      "spacedom.live",
+      "spacedom.vip"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://spacedom.live/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "Spacedom aggregator: server-rendered search with /movie/{id} and /tv/{id} detail links (IDs are random tokens, not TMDB ids). grand.spacedom.vip and spacedom.vip are the listed mirrors."
+  },
+  {
+    "id": "way2movies",
+    "name": "Way2Movies",
+    "home": "https://way2movies.vip/",
+    "enabled": true,
+    "match": [
+      "way2movies.vip"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://way2movies.vip/search?q={query}",
+      "linkPattern": "/details/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "Way2Movies aggregator: server-rendered search with /details/movie/{token} and /details/tv/{token} detail links (opaque tokens, not TMDB ids)."
+  },
+  {
+    "id": "thugtv",
+    "name": "ThugTV",
+    "home": "https://thugtv.cc/",
+    "enabled": true,
+    "match": [
+      "thugtv.cc"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://thugtv.cc/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "ThugTV aggregator: server-rendered search with /movie/{id} and /tv/{id} detail links. imovies.st is the listed same-family alternative."
+  },
+  {
+    "id": "daoban",
+    "name": "Daoban",
+    "home": "https://daoban.lol/",
+    "enabled": true,
+    "match": [
+      "daoban.lol",
+      "daoban.mom"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://daoban.lol/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "Daoban aggregator: server-rendered search with /movie/{id} and /tv/{id} detail links. daoban.mom is the listed mirror."
+  },
+  {
+    "id": "chillflix",
+    "name": "Chillflix",
+    "home": "https://chillflix.lol/",
+    "enabled": true,
+    "match": [
+      "chillflix.lol"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://chillflix.lol/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "Chillflix aggregator: server-rendered search with /movie/{id} and /tv/{id} detail links. toflix.co and vuflix.co are same-family alternatives listed by FMHY."
+  },
+  {
+    "id": "koddo",
+    "name": "Koddo",
+    "home": "https://koddo.to/",
+    "enabled": true,
+    "match": [
+      "koddo.to"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://koddo.to/en/search?q={query}",
+      "linkPattern": "/watch-(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "Koddo aggregator: /search redirects to /en/search, so the recipe points at the /en/search route directly. Server-rendered search with /en/watch-movie/{token} and /en/watch-tv/{token} detail links (opaque tokens)."
+  },
+  {
+    "id": "moviebite",
+    "name": "MovieBite",
+    "home": "https://moviebite.org/",
+    "enabled": true,
+    "match": [
+      "moviebite.org"
+    ],
+    "kind": "browser",
+    "search": {
+      "kind": "browser",
+      "url": "https://moviebite.org/search?q={query}",
+      "linkPattern": "/(movie|tv)/"
+    },
+    "resolve": {
+      "kind": "browser"
+    },
+    "notes": "MovieBite aggregator: server-rendered search with /movie/{id}/{slug} and /tv/{id}/{slug} detail links."
   }
 ]

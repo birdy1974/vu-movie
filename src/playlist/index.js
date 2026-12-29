@@ -1077,6 +1077,10 @@ export async function playlistText(baseUrl, { name: playlistName = null, hls = f
       quality: store.resolutionFor(stream) || stream.upstream?.quality,
       group: playlistName || name(),
       subtitle: subtitle || undefined,
+      // The audio channels the probe found (e.g. "AC-3 5.1 (NL)"): they ride
+      // the EXTINF title after the resolution, so an IPTV app or VLC shows
+      // what the title actually carries.
+      audio: store.audioLabelFor(stream) || undefined,
     };
     items.push({ ...common, title, url: useHls ? urls.hls : zapRelayUrl(stream, baseUrl, zapKind) });
     if (urls.direct && streamKind(stream.upstream?.url) === 'file') {
@@ -1105,14 +1109,21 @@ export async function bouquets(baseUrl, { serviceType = null } = {}) {
   const streams = await enabledStreams();
   const type = serviceType || getConfig().enigma2.serviceType || 4097;
   const layout = getConfig().enigma2.seriesLayout;
-  const entryOf = (stream) => ({
-    title: stream.title,
-    year: stream.year,
-    url: store.urlsFor(stream, baseUrl).forBox,
-    description: `${stream.title}${stream.year ? ` (${stream.year})` : ''}`,
-    subtitle: stream.profile?.subtitlePath ? (stream.profile.subtitleLanguage || '').slice(0, 3) : null,
-    ...bouquetSeriesFields(stream),
-  });
+  const entryOf = (stream) => {
+    // The audio channels the probe found, shown in the entry's description
+    // and carried through to the service label by buildBouquet (see the
+    // `audio` field there).
+    const audio = store.audioLabelFor(stream);
+    return {
+      title: stream.title,
+      year: stream.year,
+      url: store.urlsFor(stream, baseUrl).forBox,
+      description: `${stream.title}${stream.year ? ` (${stream.year})` : ''}${audio ? ` — ${audio}` : ''}`,
+      audio: audio || undefined,
+      subtitle: stream.profile?.subtitlePath ? (stream.profile.subtitleLanguage || '').slice(0, 3) : null,
+      ...bouquetSeriesFields(stream),
+    };
+  };
   const isSeries = (stream) => history.kindOf(stream.kind) === 'series';
   const movieEntries = streams.filter((stream) => !isSeries(stream)).map(entryOf);
   const seriesEntries = streams.filter(isSeries).map(entryOf);

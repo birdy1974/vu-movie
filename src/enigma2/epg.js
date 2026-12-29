@@ -15,7 +15,11 @@ const timeXml = (date) => `${date.toISOString().replace(/[-:T]/g, '').slice(0, 1
 /** OpenPLi eEPGCache keys events by SID/TSID/ONID, not URL, type or namespace. */
 export function epgIdentity(ref) {
   const parts = String(ref).replace(/^#SERVICE\s+/, '').split(':');
-  if (parts.length < 10 || parts[1] === '7') return null;
+  // Bouquet references (1:7:…) and the 1:64 markers the "markers" series
+  // layout writes are not services: they carry no SID/TSID/ONID of their
+  // own. A marker would otherwise parse as "0:0:0" — the same identity for
+  // every marker — and make the bouquet look changed at every import.
+  if (parts.length < 10 || parts[1] === '7' || parts[1] === '64') return null;
   const values = parts.slice(3, 6);
   if (!values.every((value) => /^[0-9a-f]+$/i.test(value))) return null;
   return values.map((value) => Number.parseInt(value, 16)).join(':');

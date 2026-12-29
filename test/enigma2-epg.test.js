@@ -28,6 +28,16 @@ test('XMLTV maps exact 5002 bouquet references, escapes metadata, covers now and
   assert.equal(parser.status, 0, parser.stderr);
 });
 
+test('EPG identity ignores bouquet references and 1:64 markers', () => {
+  // The "markers" series layout writes 1:64 lines into the bouquet file;
+  // they are not services and must not parse as identities (a marker would
+  // otherwise read as the same 0:0:0 identity for every marker, which the
+  // receiver helper would read as a changed bouquet at every import).
+  assert.equal(epgIdentity('1:64:0:0:0:0:0:0:0:0::The Wire'), null);
+  assert.equal(epgIdentity('1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "x.tv" ORDER BY bouquet'), null);
+  assert.equal(epgIdentity('5002:0:1:0001:0000:0000:0:0:0:0:http%3a//nas/m:Movie'), '1:0:0');
+});
+
 test('EPG identity collisions are rejected rather than attaching a plot to the wrong service', () => {
   const lines = bouquet.text.split('\n');
   const first = lines.find((line) => line.startsWith('#SERVICE '));

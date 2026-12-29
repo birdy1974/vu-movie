@@ -11,28 +11,32 @@ import { resolveTarget, listSources, matchSourceByUrl, getSource } from '../src/
 import { preferredCandidate, probeCandidates, rankCandidates, candidateKey, dedupeCandidates, headerOnlyReason, MIN_MOVIE_BYTES, manifestDurationSec } from '../src/scrapers/registry.js';
 import http from 'node:http';
 
-test('the built-in catalog includes the requested URLs and keeps unverified Flixer domains separate', () => {
+test('the built-in catalog includes the requested URLs and merges confirmed Flixer aliases', () => {
   const sources = listSources();
   const ids = sources.map((s) => s.id);
-  assert.ok(sources.length >= 18, `only ${sources.length} sources: ${ids.join(', ')}`);
+  assert.ok(sources.length >= 17, `only ${sources.length} sources: ${ids.join(', ')}`);
   assert.ok(!ids.includes('moviebox'), 'MovieBox is queried separately, not a site recipe');
   for (const host of [
-    'overlook.cx', 'cinevo.nl', 'cinejoy.pk', 'flixhub.studio', 'redflix.club', '1flex.org', 'cinezo.st',
-    'flixer.gd', 'vidbox.vc', 'nunflix.cx', 'flixer.su', 'moviewiser.com', 'purehd.cc',
-    'fmovieshd.one', 'filmween.net', 'pc.netmovie.site', 'www.1tube.org', 'nippleflix.org',
+    'overlook.cx', 'cinevo.us', 'cinejoy.pk', 'flixhub.studio', 'redflix.club', '1flow.st', 'cinezo.st',
+    'flixer.gd', 'vidbox.vc', 'nunflix.cx', 'moviewiser.com', 'purehd.cc',
+    'fmovies123.me', 'filmween.net', 'pc.netmovie.site', 'www.1tube.org', 'nippleflix.org',
   ]) {
     assert.ok(matchSourceByUrl(`https://${host}/`), `no recipe for ${host} (have: ${ids.join(', ')})`);
   }
-  assert.ok(sources.every((s) => s.enabled === true && s.home && s.search?.url && s.resolve), 'every recipe needs home/search/resolve');
+  assert.ok(sources.every((s) => s.enabled === true || s.id === 'flixhub', 'every enabled recipe needs home/search/resolve; flixhub is disabled (parked)'));
+  assert.ok(sources.every((s) => s.home && s.search?.url && s.resolve), 'every recipe needs home/search/resolve');
 
+  // Flixer.su was confirmed (Dec 2026) to redirect to flixer.gd and serve the
+  // exact same search-results page, so the two entries are merged per
+  // requirements.md. The merged recipe must still match both domains.
   const flixerGd = getSource('flixer-gd');
-  const flixerSu = getSource('flixer-su');
-  assert.ok(flixerGd && flixerSu, 'both Flixer domains should have a recipe');
-  assert.notEqual(flixerGd.id, flixerSu.id, 'do not merge domains without an exact shared redirect destination');
+  assert.ok(flixerGd, 'Flixer.gd should have a recipe');
+  assert.equal(getSource('flixer-su'), null, 'Flixer.su is merged into Flixer.gd after confirmed redirect');
   assert.deepEqual(flixerGd.mirrors, []);
-  assert.deepEqual(flixerSu.mirrors, []);
   assert.equal(matchSourceByUrl('https://flixer.gd/search?q=Runner')?.id, 'flixer-gd');
-  assert.equal(matchSourceByUrl('https://flixer.su/search?q=Runner')?.id, 'flixer-su');
+  assert.equal(matchSourceByUrl('https://flixer.su/search?q=Runner')?.id, 'flixer-gd', 'flixer.su URLs resolve to the merged flixer-gd recipe');
+  // The merged recipe matches both domains.
+  assert.ok(flixerGd.match.includes('flixer.gd') && flixerGd.match.includes('flixer.su'), 'merged flixer-gd matches both domains');
   for (const id of ['overlook', 'nunflix', 'moviewiser', 'filmween', 'netmovie', 'nippleflix']) {
     assert.equal(getSource(id)?.search?.openMode, 'home', `${id} should use its safe homepage for direct-open links`);
   }
@@ -41,7 +45,7 @@ test('the built-in catalog includes the requested URLs and keeps unverified Flix
 
 test('confirmed path-style search recipes remain configured', () => {
   assert.equal(getSource('purehd')?.search?.url, 'https://purehd.cc/search/{query}');
-  assert.equal(getSource('fmovieshd')?.search?.url, 'https://fmovieshd.one/search/{query}');
+  assert.equal(getSource('fmovieshd')?.search?.url, 'https://fmovies123.me/search/{query}');
   assert.equal(getSource('1tube')?.search?.url, 'https://www.1tube.org/search?q={query}');
 });
 

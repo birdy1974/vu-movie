@@ -3,7 +3,7 @@
  *
  * The M3U is what most people actually want next to the bouquet: a playlist file
  * that VLC (desktop, Android, Fire TV) can open directly, with the title, the
- * poster and the resolution in the EXTINF metadata.
+ * poster, the resolution and the audio channels in the EXTINF metadata.
  */
 
 import fs from 'node:fs';
@@ -23,7 +23,7 @@ export const downloadQueue = new JobQueue({ name: 'download', concurrency: Numbe
 
 /**
  * Build an M3U playlist text for one or many streams.
- * @param {object[]} items  [{ title, url, duration, logo, group, quality, subtitle }]
+ * @param {object[]} items  [{ title, url, duration, logo, group, quality, subtitle, audio }]
  */
 export function buildM3U(items, { name = 'vu-movie' } = {}) {
   const lines = ['#EXTM3U', `#PLAYLIST:${name}`];
@@ -33,7 +33,7 @@ export function buildM3U(items, { name = 'vu-movie' } = {}) {
       item.logo ? `tvg-logo="${esc(item.logo)}"` : '',
       `group-title="${esc(item.group || 'vu-movie')}"`,
     ].filter(Boolean).join(' ');
-    lines.push(`#EXTINF:-1 ${attrs},${esc(item.title)}${item.quality ? ` [${item.quality}]` : ''}`);
+    lines.push(`#EXTINF:-1 ${attrs},${esc(item.title)}${item.quality ? ` [${item.quality}]` : ''}${item.audio ? ` [${esc(item.audio)}]` : ''}`);
     if (item.subtitle) lines.push(`#EXTVLCOPT:sub-file=${item.subtitle}`);
     lines.push(item.url);
   }
