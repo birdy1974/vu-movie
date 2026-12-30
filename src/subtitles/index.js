@@ -121,7 +121,12 @@ export function shortProviderError(text, fallback = 'unexpected response') {
   if (!raw) return fallback;
   if (/<(html|!doctype|head)[\s>]/i.test(raw)) {
     const title = /<title[^>]*>([^<]+)<\/title>/i.exec(raw)?.[1]?.trim();
-    return title ? `blocked by bot protection ("${title}")` : 'blocked by bot protection (HTML error page)';
+    if (!title) return 'HTML error page';
+    // Only actual bot challenges (Cloudflare "Just a moment..." etc.) get
+    // the bot-protection label; a plain 404 page is just an error page.
+    return /just a moment|attention required|checking your browser|are you human/i.test(title)
+      ? `blocked by bot protection ("${title}")`
+      : `HTML error page ("${title}")`;
   }
   return raw.replace(/\s+/g, ' ').slice(0, 160);
 }
