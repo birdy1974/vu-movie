@@ -6,7 +6,7 @@ import {
   decodeSubtitle, cleanSrt, countCues, vttToSrt, applyOffset, scoreResult,
   normaliseLang, extractSubtitleFromBuffer, isZip,
 } from '../src/subtitles/util.js';
-import { listProviders, parseAddic7edRows, parseTvsubsSeason, parseTvsubsEpisode } from '../src/subtitles/index.js';
+import { listProviders, getProvider, shortProviderError, parseAddic7edRows, parseTvsubsSeason, parseTvsubsEpisode } from '../src/subtitles/index.js';
 
 
 /* ------------------------------------------------------------------ *
@@ -228,4 +228,50 @@ test('parseTvsubsEpisode lists the subtitle files of an episode-language page', 
   assert.equal(entries[0].id, '247178');
   assert.equal(entries[0].release, 'True.Detective.S03E01.720p.Web-DL.NTb.en.srt');
   assert.equal(entries[1].id, '247179');
+});
+
+test('OpenSubtitles.org search accepts the API\'s "200 OK" status', async () => {
+  // Regression (from the CI log): the legacy API answers status "200 OK",
+  // and the strict `!== '200'` check threw away every successful search.
+  const provider = getProvider('opensubtitles-org');
+  const originalCall = provider.call;
+  const originalToken = provider.token;
+  try {
+    provider.token = null;
+    provider.call = async (method) => (method === 'LogIn'
+      ? [{ token: 'tok', status: '200 OK' }]
+      : [{
+          status: '200 OK',
+          data: [{
+            IDSubtitleFile: '12345', SubLanguageID: 'eng', MovieName: 'Ronin',
+            SubDownloadLink: 'https://example.test/dl/12345', SubFileName: 'Ronin.srt',
+          }],
+        }]);
+    const hits = await provider.search({ title: 'Ronin', languages: ['en'], kind: 'movie' });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].id, '12345');
+    assert.equal(provider.state.ok, true);
+
+    provider.call = async (method) => (method === 'LogIn'
+      ? [{ token: 'tok', status: '200 OK' }]
+      : [{ status: '401 Unauthorized', data: [] }]);
+    await assert.rejects(
+      provider.search({ title: 'Ronin', languages: ['en'], kind: 'movie' }),
+      /failed with status 401/,
+    );
+  } finally {
+    provider.call = originalCall;
+    provider.token = originalToken;
+  }
+});
+
+test('shortProviderError collapses HTML error pages and truncates long text', () => {
+  const cloudflare = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"></head><body>challenge</body></html>';
+  assert.equal(shortProviderError(cloudflare), 'blocked by bot protection ("Just a moment...")');
+  assert.equal(shortProviderError('<html><body>404 Not Found</body></html>'), 'blocked by bot protection (HTML error page)');
+  assert.equal(shortProviderError(''), 'unexpected response');
+  assert.equal(shortProviderError('HTTP 503', 'fallback'), 'HTTP 503');
+  const long = shortProviderError(`boom ${'x'.repeat(500)}`);
+  assert.ok(long.length <= 160);
+  assert.ok(!long.includes('<'));
 });
