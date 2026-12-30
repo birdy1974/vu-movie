@@ -306,13 +306,39 @@ export function matroskaOnBoxAdvice({ container = '', serviceType = null } = {})
   return `Matroska on the Enigma2 output cannot be played by service type ${service.type} (${service.short}): the bouquet hands the box a .ts service reference and ${service.player === 'dvb' ? 'a DVB service does not play an HTTP stream' : 'GStreamer shows a black screen on Matroska bytes arriving through it'}. Either bind an MPEG-TS template to the Enigma2 / Duo2 output, or set Settings → Enigma2 → Service type to 5002 (ServiceApp exteplayer3), which demuxes Matroska itself.`;
 }
 
-/** Add our bouquet to bouquets.tv exactly once (idempotent). */
+/**
+ * Add our bouquet to bouquets.tv exactly once (idempotent), and remove
+ * this bouquet family's season-file lines from it. Season files are
+ * nested INSIDE the main bouquet (FROM BOUQUET references in the main
+ * file); a season line in bouquets.tv itself surfaces on the box as a
+ * top-level "<Show> S01" bouquet next to ours — Enigma2 shows every
+ * bouquets.tv entry at the highest level. Such lines (left by older
+ * pushes, or written when the box itself rewrote bouquets.tv) were
+ * never cleaned up, so they stuck around forever. Foreign bouquets —
+ * including any nested files of theirs — are untouched.
+ */
 export function patchBouquetsTv(existingText, bouquetFile) {
-  const line = `#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "${bouquetFile}" ORDER BY bouquet`;
+  const line = bouquetRefLine(bouquetFile);
   const current = String(existingText || '');
-  if (current.includes(bouquetFile)) return { text: current, changed: false, line };
-  const base = current.trim().length ? current.replace(/\s*$/, '') : '#NAME User - bouquets (TV)';
-  return { text: `${base}\n${line}\n`, changed: true, line };
+  const base = String(bouquetFile).replace(/^userbouquet\./, '').replace(/\.tv$/, '');
+  const childPattern = new RegExp(`^userbouquet\\.${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.[^"]+\\.tv$`);
+  let hasMain = false;
+  const kept = [];
+  for (const existing of current.split('\n')) {
+    const target = /FROM BOUQUET "([^"]+)"/.exec(existing)?.[1];
+    if (target && target !== bouquetFile && childPattern.test(target)) continue;
+    if (target === bouquetFile) {
+      if (hasMain) continue;
+      hasMain = true;
+    }
+    kept.push(existing);
+  }
+  let text = kept.join('\n');
+  if (!hasMain) {
+    const trimmed = text.trim().length ? text.replace(/\s*$/, '') : '#NAME User - bouquets (TV)';
+    text = `${trimmed}\n${line}\n`;
+  }
+  return { text, changed: text !== current, line };
 }
 
 /* ------------------------------------------------------------------ *
