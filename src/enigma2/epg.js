@@ -51,7 +51,9 @@ export function externalEpgCollisions(items, bouquet, receiver) {
   const colliding = new Map();
   const names = receiver.list();
   for (const name of names) {
-    if (!/^userbouquet\.[A-Za-z0-9._-]+\.(?:tv|radio)$/.test(name) || ours.has(name)) continue;
+    // subbouquet.* included: foreign nested season files can collide too;
+    // ours (main + subbouquet season files, via fileNames) are skipped above.
+    if (!/^(?:userbouquet|subbouquet)\.[A-Za-z0-9._-]+\.(?:tv|radio)$/.test(name) || ours.has(name)) continue;
     // Best-effort: one unreadable foreign bouquet (odd name, FTP hiccup)
     // must not abort the whole EPG push before anything is written.
     let text;

@@ -130,10 +130,18 @@ export function bouquetRefLine(fileName) {
  *
  * A series gets the structure stalker-proxy-manager writes with its
  * `season_bouquets` layout — **`seasons`**: every show + season is a bouquet
- * of its own (`userbouquet.vu-movie.trinity-s01.tv`, `#NAME Trinity S01`)
+ * of its own (`subbouquet.vu-movie.trinity-s01.tv`, `#NAME Trinity S01`)
  * listing the episodes as `Trinity S01E01`, and the main bouquet references
  * it where the show first appears in the playlist, so on the box it reads
- * `vu-movie (TV) / Trinity S01 / Trinity S01E01`. The alternative
+ * `vu-movie (TV) / Trinity S01 / Trinity S01E01`. The `subbouquet.` prefix
+ * is load-bearing: Enigma2's bouquet loader promotes every `userbouquet.*`
+ * file not referenced in bouquets.tv to the TOP-LEVEL bouquet list
+ * (`load_unlinked_userbouquets`, default on) and flushes it back into
+ * bouquets.tv, so a season file named `userbouquet.…` resurfaces as a
+ * top-level "<Show> S01" bouquet on every reload — no bouquets.tv scrub can
+ * outrun that. `subbouquet.*` files are invisible to that scan and are
+ * skipped when bouquets.tv is written, which is exactly Enigma2's own
+ * nesting convention. The alternative
  * **`markers`** keeps everything in one file: a 1:64 marker with the show's
  * name, a marker `Show - Season N` per season, then the episodes.
  *
@@ -225,7 +233,7 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
       let slug = `${bouquetSlug(step.show)}-s${String(season).padStart(2, '0')}`;
       for (let n = 2; slugs.has(slug); n += 1) slug = `${bouquetSlug(step.show)}-s${String(season).padStart(2, '0')}-${n}`;
       slugs.add(slug);
-      const child = file(label, `userbouquet.${base}.${slug}.tv`);
+      const child = file(label, `subbouquet.${base}.${slug}.tv`);
       child.show = step.show;
       child.season = season;
       for (const entry of [...episodes].sort(byEpisode)) {
@@ -268,12 +276,19 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
   };
 }
 
-/** Our season files on the receiver that this bouquet no longer has (seasons removed from the playlist). */
+/**
+ * Our season files on the receiver that this bouquet no longer has (seasons removed from the playlist).
+ * Both prefixes: current season files are `subbouquet.<base>.<slug>.tv`, but
+ * pushes before the rename wrote `userbouquet.<base>.<slug>.tv` — those must
+ * be collected too, because Enigma2 promotes every such leftover to the
+ * top-level bouquet list on reload (see buildBouquet).
+ */
 export function staleChildFiles(names, bouquet) {
   const base = bouquetFileBase(bouquet.name);
-  const prefix = `userbouquet.${base}.`;
+  const prefixes = [`subbouquet.${base}.`, `userbouquet.${base}.`];
   const keep = new Set(bouquet.fileNames || [bouquet.fileName]);
-  return [...names].filter((candidate) => candidate.startsWith(prefix) && candidate.endsWith('.tv') && candidate !== bouquet.fileName && !keep.has(candidate));
+  return [...names].filter((candidate) => prefixes.some((prefix) => candidate.startsWith(prefix))
+    && candidate.endsWith('.tv') && candidate !== bouquet.fileName && !keep.has(candidate));
 }
 
 /**
@@ -312,10 +327,14 @@ export function matroskaOnBoxAdvice({ container = '', serviceType = null } = {})
  * nested INSIDE the main bouquet (FROM BOUQUET references in the main
  * file); a season line in bouquets.tv itself surfaces on the box as a
  * top-level "<Show> S01" bouquet next to ours — Enigma2 shows every
- * bouquets.tv entry at the highest level. Such lines (left by older
- * pushes, or written when the box itself rewrote bouquets.tv) were
- * never cleaned up, so they stuck around forever. Foreign bouquets —
- * including any nested files of theirs — are untouched.
+ * bouquets.tv entry at the highest level. Such lines were written there by
+ * Enigma2 itself: its loader promotes every `userbouquet.*` file missing
+ * from bouquets.tv (`load_unlinked_userbouquets`) and flushes the result
+ * back to disk, resurrecting any line a scrub removed — which is why the
+ * season files are `subbouquet.*` now (invisible to that promotion). This
+ * scrub cleans up the lines that promotion already wrote on long-lived
+ * boxes. Foreign bouquets — including any nested files of theirs — are
+ * untouched.
  *
  * `scrubFiles` names the sibling family's main bouquet file (series when
  * pushing movies and vice versa): its season lines are scrubbed too —
@@ -331,9 +350,16 @@ export function patchBouquetsTv(existingText, bouquetFile, scrubFiles = []) {
   // family — the other list momentarily empty — must still not leave the
   // sibling's season lines sitting at the top level.
   const escape = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const childPatterns = [bouquetFile, ...scrubFiles].map((file) => {
-    const base = String(file).replace(/^userbouquet\./, '').replace(/\.tv$/, '');
-    return new RegExp(`^userbouquet\\.${escape(base)}\\.[^"]+\\.tv$`);
+  // Both prefixes: season files are subbouquet.* now, but bouquets.tv on
+  // long-lived boxes still carries legacy userbouquet.* season lines (written
+  // there by Enigma2's unlinked-userbouquet promotion — see buildBouquet);
+  // the scrub removes those, the naming prevents new ones.
+  const childPatterns = [bouquetFile, ...scrubFiles].flatMap((file) => {
+    const base = String(file).replace(/^(?:userbouquet|subbouquet)\./, '').replace(/\.tv$/, '');
+    return [
+      new RegExp(`^userbouquet\\.${escape(base)}\\.[^"]+\\.tv$`),
+      new RegExp(`^subbouquet\\.${escape(base)}\\.[^"]+\\.tv$`),
+    ];
   });
   const mains = new Set([bouquetFile, ...scrubFiles]);
   const seenMains = new Set();
