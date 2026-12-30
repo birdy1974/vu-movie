@@ -110,6 +110,22 @@ function readTextFrom(xml, open, close, from) {
   return { text: xml.slice(s + open.length, e), end: e + close.length };
 }
 
+/**
+ * One-line version of a provider error, safe for logs and the UI: an HTML
+ * error page (Cloudflare challenge, parked domain, dead endpoint) collapses
+ * to its title instead of dumping hundreds of characters of markup into
+ * every log line (the CI log was full of raw "Just a moment..." pages).
+ */
+export function shortProviderError(text, fallback = 'unexpected response') {
+  const raw = String(text ?? '').trim();
+  if (!raw) return fallback;
+  if (/<(html|!doctype|head)[\s>]/i.test(raw)) {
+    const title = /<title[^>]*>([^<]+)<\/title>/i.exec(raw)?.[1]?.trim();
+    return title ? `blocked by bot protection ("${title}")` : 'blocked by bot protection (HTML error page)';
+  }
+  return raw.replace(/\s+/g, ' ').slice(0, 160);
+}
+
 export function parseXmlRpc(xml) {
   const params = [];
   let i = 0;
@@ -220,8 +236,12 @@ class OpenSubtitlesOrg extends Provider {
       allowFailure: true,
       retries: 0,
     });
-    if (!res.ok) throw new Error(res.error || `HTTP ${res.status}`);
-    return parseXmlRpc(res.text);
+    if (!res.ok) throw new Error(shortProviderError(res.error || `HTTP ${res.status}`));
+    const parsed = parseXmlRpc(res.text);
+    if (!parsed.length) {
+      throw new Error(`OpenSubtitles.org returned no XML-RPC result (${shortProviderError(res.text)})`);
+    }
+    return parsed;
   }
 
   async login() {
@@ -251,7 +271,10 @@ class OpenSubtitlesOrg extends Provider {
       queries.push(q);
     }
     const [result] = await this.call('SearchSubtitles', [token, queries]);
-    if (String(result?.status) !== '200') {
+    // The legacy API answers status "200 OK", not "200": a strict equality
+    // check here threw away every successful search (CI log: "failed with
+    // status 200 OK" on a healthy response).
+    if (!String(result?.status || '').startsWith('200')) {
       this.setState(false, `status ${result?.status}`);
       throw new Error(`SearchSubtitles failed with status ${result?.status}`);
     }
@@ -537,7 +560,7 @@ class Tvsubtitles extends Provider {
   async search(ctx) {
     if (ctx.kind !== 'series') return [];
     const search = await request(`http://www.tvsubtitles.net/search.php?q=${encodeURIComponent(ctx.title)}`, { allowFailure: true, retries: 1 });
-    if (!search.ok) throw new Error(`search page failed (${search.error || search.status})`);
+    if (!search.ok) throw new Error(`search page failed (${shortProviderError(search.error || `HTTP ${search.status}`)})`);
     const show = /<a href="\/tvshow-(\d+)\.html"[^>]*>([^<]+)</.exec(search.text);
     if (!show) {
       this.setState(false, 'no show match — page layout may have changed');
@@ -1158,8 +1181,12 @@ async function runSearch(ctx, filterTarget, active, relaxed) {
       return hits;
     } catch (err) {
       failed += 1;
-      p.setState(false, `search failed: ${String(err?.message || err)}`);
-      logError('subtitles', `${p.id}: search failed`, err, { title: ctx.title });
+      // One-line, HTML-free version for state/log messages; the original
+      // stack is preserved for the error log below.
+      const cleanError = new Error(shortProviderError(err?.message || err));
+      if (err?.stack) cleanError.stack = err.stack;
+      p.setState(false, `search failed: ${cleanError.message}`);
+      logError('subtitles', `${p.id}: search failed`, cleanError, { title: ctx.title });
       return [];
     }
   }));
@@ -1344,5 +1371,5 @@ export async function autoFetch(target, { offsetMs = 0 } = {}) {
 export default {
   listProviders, searchSubtitles, searchSubtitlesDetailed, fetchSubtitle, storeSubtitle, autoFetch, testProvider,
   videoFactsFor, videoSummaryFor,
-  getProvider, parseXmlRpc, CustomProvider, parseAddic7edRows, parseTvsubsSeason, parseTvsubsEpisode,
+  getProvider, parseXmlRpc, shortProviderError, CustomProvider, parseAddic7edRows, parseTvsubsSeason, parseTvsubsEpisode,
 };
