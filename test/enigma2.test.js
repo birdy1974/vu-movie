@@ -472,6 +472,82 @@ test('a push removes a stale top-level season line from bouquets.tv but keeps th
   assert.ok(files.get('userbouquet.vu-series.tv').includes('FROM BOUQUET "userbouquet.vu-series.trinity-s01.tv"'), 'and still nested inside the series bouquet');
 });
 
+test('patchBouquetsTv scrubs a sibling family when asked (movies push, series seasons)', () => {
+  // A publish that pushes only the movies must not leave the series
+  // family's season lines at the top level (the series push is skipped
+  // whenever the series list is momentarily empty).
+  const seeded = [
+    '#NAME User - bouquets (TV)',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.favourites.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-movie.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.trinity-s01.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.trinity-s02.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.tv" ORDER BY bouquet',
+    '',
+  ].join('\n');
+  const patched = patchBouquetsTv(seeded, 'userbouquet.vu-movie.tv', ['userbouquet.vu-series.tv']);
+  assert.ok(!patched.text.includes('trinity-s01'), 'the sibling season registration is gone');
+  assert.ok(!patched.text.includes('trinity-s02'));
+  assert.equal((patched.text.match(/FROM BOUQUET "userbouquet\.vu-series\.tv"/g) || []).length, 1, 'the sibling main stays, exactly once');
+  assert.equal((patched.text.match(/FROM BOUQUET "userbouquet\.vu-movie\.tv"/g) || []).length, 1, 'our main stays, exactly once');
+  assert.ok(patched.text.includes('userbouquet.favourites.tv'), 'foreign bouquets stay');
+});
+
+test('a movies-only push also scrubs the series family top-level season lines', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const cfg = getConfig().enigma2;
+  const saved = { host: cfg.host, port: cfg.port, username: cfg.username, password: cfg.password, rootDir: cfg.rootDir, ftpPort: cfg.ftpPort, ftpEnabled: cfg.ftpEnabled, bouquetName: cfg.bouquetName, seriesBouquetName: cfg.seriesBouquetName };
+  Object.assign(cfg, { host: '192.168.1.50', port: 80, username: 'root', password: 'boxpw', rootDir: '/etc/enigma2', ftpPort: 21, ftpEnabled: true, bouquetName: 'vu-movie', seriesBouquetName: 'vu-series' });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    Object.assign(cfg, saved);
+    resetStatusCache();
+  });
+  globalThis.fetch = async (url) => {
+    const requestUrl = String(url);
+    if (requestUrl.endsWith('/web/about')) return new Response(ABOUT_XML, { status: 200 });
+    if (requestUrl.includes('servicelistreload')) return new Response('OK', { status: 200 });
+    if (requestUrl.includes('/web/getservices')) return new Response('<e2services><e2service>fixture</e2service></e2services>', { status: 200 });
+    return new Response('not found', { status: 404 });
+  };
+  // The reported state: both mains registered, plus the series seasons at
+  // the top level. This push carries movies only — the series push is
+  // skipped — and must still clear the series seasons out of the index.
+  const seeded = [
+    '#NAME User - bouquets (TV)',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.favourites.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-movie.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.trinity-s01.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.trinity-s02.tv" ORDER BY bouquet',
+    '',
+  ].join('\n');
+  const files = new Map([
+    ['bouquets.tv', seeded],
+    ['userbouquet.vu-series.trinity-s01.tv', '#NAME Trinity S01\n'],
+    ['userbouquet.vu-series.trinity-s02.tv', '#NAME Trinity S02\n'],
+  ]);
+  const fileTransport = {
+    via: 'ftp',
+    list: () => new Set(files.keys()),
+    read: (name, knownNames) => new Set(knownNames).has(name) ? files.get(name) : null,
+    writeAtomic: (name, content) => { files.set(name, content); },
+    remove: (name) => { files.delete(name); },
+  };
+  const result = await pushBouquet([
+    { title: 'Fixture movie', url: 'http://nas:8080/s/token/fixture.ts' },
+  ], { name: 'vu-movie' }, { fileTransport });
+
+  assert.equal(result.ok, true);
+  const index = files.get('bouquets.tv');
+  assert.ok(!index.includes('trinity-s01'), 'the series season no longer sits at the top level');
+  assert.ok(!index.includes('trinity-s02'));
+  assert.equal((index.match(/FROM BOUQUET "userbouquet\.vu-series\.tv"/g) || []).length, 1, 'the series bouquet itself stays registered');
+  assert.equal((index.match(/FROM BOUQUET "userbouquet\.vu-movie\.tv"/g) || []).length, 1);
+  assert.ok(index.includes('userbouquet.favourites.tv'), 'foreign bouquets remain');
+});
+
 test('FTP disabled reports the real upload requirement instead of probing unsupported WebIF endpoints', async (t) => {
   const originalFetch = globalThis.fetch;
   const cfg = getConfig().enigma2;
