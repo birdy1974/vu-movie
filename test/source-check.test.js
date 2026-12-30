@@ -54,6 +54,7 @@ async function fakeSource(t, id) {
   registry.loadSources({ force: true });
   t.after(async () => {
     config.saveConfig({ scraper: { customSources: config.getConfig().scraper.customSources.filter((s) => s.id !== id) } });
+    config.saveConfig({ sources: { disabled: [], enabled: [] } });
     registry.loadSources({ force: true });
     registry.resetSourceHealth(id);
     sourceCheck._setTargetsForTest(null);
@@ -175,4 +176,31 @@ test('a sweep leaves a source in circuit-breaker cooldown alone', async (t) => {
   assert.deepEqual(result.checked, []);
   assert.equal(state.hits, 0, 'a cooling-down source is not probed');
   assert.equal(registry.healthOf('check-cooldown-test').autoDisabled, false, 'cooldown alone does not disable');
+});
+
+test('a disabled source is tested too: no result leaves it disabled, a result enables it', async (t) => {
+  const { state } = await fakeSource(t, 'check-disabled-test');
+  config.saveConfig({ sources: { disabled: ['check-disabled-test'] } });
+  registry.loadSources({ force: true });
+  const entry = () => registry.listSources().find((s) => s.id === 'check-disabled-test');
+  assert.equal(entry().enabled, false);
+
+  sourceCheck._setTargetsForTest(['check-disabled-test']);
+  state.mode = 'empty';
+  let result = await sourceCheck.checkNow();
+  assert.ok(result.checked.includes('check-disabled-test'), 'the disabled source was probed');
+  assert.ok(state.hits > 0, 'the provider was actually asked');
+  assert.equal(entry().enabled, false, 'no result: still disabled');
+  assert.ok(config.getConfig().sources.disabled.includes('check-disabled-test'));
+  assert.equal(registry.healthOf('check-disabled-test').autoDisabled, false, 'already disabled: nothing extra to exclude');
+  assert.deepEqual(result.reenabled, []);
+
+  state.mode = 'ok';
+  result = await sourceCheck.checkNow();
+  assert.deepEqual(result.reenabled, ['check-disabled-test']);
+  assert.equal(entry().enabled, true, 'a result enables the source');
+  assert.ok(!config.getConfig().sources.disabled.includes('check-disabled-test'), 'the enablement is persisted');
+
+  const back = await searchOnly('check-disabled-test');
+  assert.equal(back.results.length, 1);
 });

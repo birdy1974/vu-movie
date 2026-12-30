@@ -610,20 +610,14 @@ router.post('/sources/enabled', wrap(async (req, res) => {
   for (const entry of patch) { if (entry && entry.id) byId[String(entry.id)] = Boolean(entry.enabled); }
   const ids = Object.keys(byId);
   if (!ids.length) return res.status(400).json({ ok: false, error: 'no source changes given' });
-  const current = getConfig();
-  const disabled = new Set(current.sources?.disabled || []);
-  const enabledSet = new Set(current.sources?.enabled || []);
+  // Start from the currently enabled set, apply the flips, and let the
+  // registry persist it (it also readmits manually enabled sources from any
+  // source-check exclusion right away).
+  const enabledNow = new Set(registry.listSources().filter((s) => s.enabled).map((s) => s.id));
   for (const [id, on] of Object.entries(byId)) {
-    if (on) { disabled.delete(id); enabledSet.add(id); }
-    else { disabled.add(id); enabledSet.delete(id); }
+    if (on) enabledNow.add(id); else enabledNow.delete(id);
   }
-  saveConfig({ sources: { disabled: [...disabled], enabled: [...enabledSet] } });
-  registry.loadSources({ force: true });
-  // A manual enable is an operator override: readmit the source to Search
-  // right away instead of waiting for its next successful source check.
-  for (const [id, on] of Object.entries(byId)) {
-    if (on) registry.setSourceAutoDisabled(id, false);
-  }
+  registry.setSourcesEnabled([...enabledNow]);
   log.info('api', `source enablement changed: ${ids.map((id) => `${id}=${byId[id] ? 'on' : 'off'}`).join(', ')}`);
   res.json({ ok: true, sources: registry.listSources(), sourceCheck: sourceCheck.status() });
 }));

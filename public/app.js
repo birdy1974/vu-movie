@@ -4304,7 +4304,7 @@ const SETTINGS_LABELS = {
   'enigma2.autoPushDelaySec': ['Auto push delay (s)', 'How long a burst of edits is collected before the one push that follows — re-ordering five items or ticking three boxes is one upload. 0 = push right away; 5 by default.'],
 
   'scraper.browserConcurrency': ['Browser concurrency', 'How many headless pages may resolve at the same time.'],
-  'scraper.sourceCheckIntervalMinutes': ['Source check interval (min)', 'Every N minutes the server searches each enabled source once with a test query. A source that returns no results is disabled in Search until a later check finds results again; a source that errors during a normal search sits out the next one. 0 turns the periodic check off.'],
+  'scraper.sourceCheckIntervalMinutes': ['Source check interval (min)', 'Every N minutes the server searches every source once with a test query — disabled sources included. A source that returns results is (re-)enabled, one that returns none is disabled until a later check finds results again. A source that errors during a normal search also sits out the next one. 0 turns the periodic check off.'],
   'scraper.browserIdleSeconds': ['Browser idle (s)', 'Close the headless browser after this many idle seconds.'],
   'scraper.resolveTimeoutMs': ['Resolve timeout (ms)', 'Give up on one candidate after this long.'],
   'scraper.probeCandidates': ['Probe candidates', 'Run ffprobe on every candidate so dead mirrors are filtered out.'],

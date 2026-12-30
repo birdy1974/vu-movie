@@ -2,11 +2,12 @@
  * vu-movie — periodic source check.
  *
  * Every `scraper.sourceCheckIntervalMinutes` (Settings → Scraper, default
- * 15 min) each enabled source — MovieBox included — is searched once with a
- * query every catalogue answers. A source that gives no results (or errors)
- * leaves Search until a later check finds results again; one that answers
- * again returns on its own. Sources the operator disabled in config are
- * never probed or re-enabled by the check.
+ * 15 min) **every** source — enabled or disabled, MovieBox included — is
+ * searched once with a query every catalogue answers. The result decides:
+ * results → the source is enabled (a disabled one is switched back on in
+ * config); no results → the source is disabled (an enabled one leaves
+ * Search until a later check revives it). Sources in circuit-breaker
+ * cooldown are the only ones skipped by a sweep.
  *
  * The exclusion itself lives in the registry's health bookkeeping
  * (`autoDisabled`); `searchAll` skips such sources and reports why. A search
@@ -71,9 +72,10 @@ async function probeOne(sourceId) {
 }
 
 /**
- * Run one sweep over the enabled sources (plus MovieBox), or probe a single
- * source when `sourceId` is given. Sources in circuit-breaker cooldown are
- * left alone during a sweep — probing them would defeat the breaker.
+ * Run one sweep over every source (enabled or disabled, plus MovieBox), or
+ * probe a single source when `sourceId` is given. Results enable, no
+ * results disable. Sources in circuit-breaker cooldown are left alone
+ * during a sweep — probing them would defeat the breaker.
  */
 export async function checkNow({ sourceId = null } = {}) {
   if (running) return { skipped: true, reason: 'a source check is already running' };
@@ -86,20 +88,28 @@ export async function checkNow({ sourceId = null } = {}) {
   try {
     const manual = Boolean(sourceId);
     let targets;
+    // Enablement as the sweep found it: a result enables (below), no result
+    // disables. Disabled sources are probed too — that is how they come back.
+    const enabledBefore = new Set();
     if (manual) {
       targets = [sourceId];
     } else if (targetsOverride) {
       targets = [...targetsOverride];
     } else {
-      targets = registry.listSources().filter((s) => s.enabled).map((s) => s.id);
+      targets = registry.listSources().map((s) => s.id);
       targets.push('moviebox');
     }
+    for (const s of registry.listSources()) {
+      if (s.enabled) enabledBefore.add(s.id);
+    }
+    const toEnable = [];
     const probe = async (id) => {
       if (!manual && registry.isSourceCoolingDown(id)) {
         result.coolingDown.push(id);
         return;
       }
       const wasAutoDisabled = Boolean(registry.healthOf(id).autoDisabled);
+      const wasDisabled = id !== 'moviebox' && !enabledBefore.has(id) && Boolean(registry.getSource(id));
       let outcome;
       try {
         outcome = await probeOne(id);
@@ -109,16 +119,23 @@ export async function checkNow({ sourceId = null } = {}) {
       }
       result.checked.push(id);
       if (outcome.ok) {
-        // noteHealth already cleared the exclusion; surface the comeback.
-        if (wasAutoDisabled) {
+        // noteHealth already cleared any exclusion; a config-disabled
+        // source additionally gets switched back on in config (batched
+        // after the pool, one rewrite per sweep).
+        if (wasDisabled) toEnable.push(id);
+        if (wasAutoDisabled || wasDisabled) {
           result.reenabled.push(id);
           log.info('scraper', `source check: ${id} answers again (${outcome.results} results) — back in Search`);
         }
       } else {
-        registry.setSourceAutoDisabled(id, true);
-        if (!wasAutoDisabled) result.disabled.push(id);
         result.failed.push({ sourceId: id, error: outcome.error || 'no results' });
-        log.warn('scraper', `source check: ${id} gave no results — out of Search until it answers again`, { error: outcome.error || undefined });
+        if (wasDisabled) {
+          log.warn('scraper', `source check: ${id} still gives no results — stays disabled`, { error: outcome.error || undefined });
+        } else {
+          registry.setSourceAutoDisabled(id, true);
+          if (!wasAutoDisabled) result.disabled.push(id);
+          log.warn('scraper', `source check: ${id} gave no results — out of Search until it answers again`, { error: outcome.error || undefined });
+        }
       }
     };
     const pool = 3;
@@ -129,6 +146,11 @@ export async function checkNow({ sourceId = null } = {}) {
         await probe(id);
       }
     }));
+    if (toEnable.length) {
+      // Disabled sources that answered are switched back on in config.
+      registry.setSourcesEnabled([...enabledBefore, ...toEnable]);
+      log.info('scraper', `source check: re-enabled in config: ${toEnable.join(',')}`);
+    }
     result.durationMs = Date.now() - startedAt;
     state.lastRunAt = new Date().toISOString();
     state.lastResult = {

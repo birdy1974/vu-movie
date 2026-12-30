@@ -16,7 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { errorText, log, logError, truncate } from '../core/log.js';
-import { getConfig } from '../core/config.js';
+import { getConfig, saveConfig } from '../core/config.js';
 import {
   probe, parseHlsMaster, streamKind, checkBinaries, isInitSegmentUrl,
   parseHlsMediaDuration, parseDashMediaDuration, formatResolution, audioOnlyReason,
@@ -237,6 +237,30 @@ export function setSourceAutoDisabled(id, on = true) {
 export function noteSourceError(id, message) {
   noteHealth(id, false, message);
   patchHealth(id, { skipNextSearch: true });
+}
+
+/**
+ * Persist which sources are enabled (`sources.disabled` in config, plus the
+ * `sources.enabled` allowlist when one is already in use — writing a partial
+ * allowlist would disable every unlisted source, so both lists are always
+ * rewritten from the full desired set) and reload the registry. Sources
+ * being enabled are readmitted from any source-check exclusion at once.
+ * @param {string[]} enabledIds ids that should end up enabled
+ * @returns {string[]} the ids actually enabled (unknown ids dropped)
+ */
+export function setSourcesEnabled(enabledIds) {
+  const known = loadSources().map((s) => s.id);
+  const enabled = new Set((enabledIds || []).filter((id) => known.includes(id)));
+  const wasAllowlist = (getConfig().sources?.enabled || []).length > 0;
+  saveConfig({
+    sources: {
+      disabled: known.filter((id) => !enabled.has(id)),
+      enabled: wasAllowlist ? [...enabled] : [],
+    },
+  });
+  for (const id of enabled) setSourceAutoDisabled(id, false);
+  loadSources({ force: true });
+  return [...enabled];
 }
 /** Manually reset a source's circuit breaker (called from the UI / /api/health reset). */
 export function resetSourceHealth(id = null) {
