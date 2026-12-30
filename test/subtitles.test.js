@@ -268,7 +268,8 @@ test('OpenSubtitles.org search accepts the API\'s "200 OK" status', async () => 
 test('shortProviderError collapses HTML error pages and truncates long text', () => {
   const cloudflare = '<!DOCTYPE html><html lang="en-US"><head><title>Just a moment...</title><meta http-equiv="Content-Type" content="text/html; charset=UTF-8"></head><body>challenge</body></html>';
   assert.equal(shortProviderError(cloudflare), 'blocked by bot protection ("Just a moment...")');
-  assert.equal(shortProviderError('<html><body>404 Not Found</body></html>'), 'blocked by bot protection (HTML error page)');
+  assert.equal(shortProviderError('<html><head><title>404 Not Found</title></head><body>x</body></html>'), 'HTML error page ("404 Not Found")');
+  assert.equal(shortProviderError('<html><body>oops</body></html>'), 'HTML error page');
   assert.equal(shortProviderError(''), 'unexpected response');
   assert.equal(shortProviderError('HTTP 503', 'fallback'), 'HTTP 503');
   const long = shortProviderError(`boom ${'x'.repeat(500)}`);
