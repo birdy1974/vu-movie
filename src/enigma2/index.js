@@ -316,20 +316,36 @@ export function matroskaOnBoxAdvice({ container = '', serviceType = null } = {})
  * pushes, or written when the box itself rewrote bouquets.tv) were
  * never cleaned up, so they stuck around forever. Foreign bouquets —
  * including any nested files of theirs — are untouched.
+ *
+ * `scrubFiles` names the sibling family's main bouquet file (series when
+ * pushing movies and vice versa): its season lines are scrubbed too —
+ * a publish that pushes only one family (the other list momentarily
+ * empty) must not leave the sibling's seasons at the top level — while
+ * the sibling's own registration is left exactly as it is.
  */
-export function patchBouquetsTv(existingText, bouquetFile) {
+export function patchBouquetsTv(existingText, bouquetFile, scrubFiles = []) {
   const line = bouquetRefLine(bouquetFile);
   const current = String(existingText || '');
-  const base = String(bouquetFile).replace(/^userbouquet\./, '').replace(/\.tv$/, '');
-  const childPattern = new RegExp(`^userbouquet\\.${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.[^"]+\\.tv$`);
+  // Our own family plus any sibling families passed in (the series bouquet
+  // when pushing movies and vice versa): a publish that pushes only one
+  // family — the other list momentarily empty — must still not leave the
+  // sibling's season lines sitting at the top level.
+  const escape = (value) => String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const childPatterns = [bouquetFile, ...scrubFiles].map((file) => {
+    const base = String(file).replace(/^userbouquet\./, '').replace(/\.tv$/, '');
+    return new RegExp(`^userbouquet\\.${escape(base)}\\.[^"]+\\.tv$`);
+  });
+  const mains = new Set([bouquetFile, ...scrubFiles]);
+  const seenMains = new Set();
   let hasMain = false;
   const kept = [];
   for (const existing of current.split('\n')) {
     const target = /FROM BOUQUET "([^"]+)"/.exec(existing)?.[1];
-    if (target && target !== bouquetFile && childPattern.test(target)) continue;
-    if (target === bouquetFile) {
-      if (hasMain) continue;
-      hasMain = true;
+    if (target && !mains.has(target) && childPatterns.some((re) => re.test(target))) continue;
+    if (target && mains.has(target)) {
+      if (seenMains.has(target)) continue;
+      seenMains.add(target);
+      if (target === bouquetFile) hasMain = true;
     }
     kept.push(existing);
   }
@@ -800,7 +816,15 @@ export async function pushBouquet(entries, { name = null, dryRun = false } = {},
       catch (err) { log.warn('enigma2', `could not remove ${stale}`, { error: String(err?.message || err) }); }
     }
 
-    const patched = patchBouquetsTv(bouquetsTv || '', bouquet.fileName);
+    // Scrub the sibling family's season lines too (movies ↔ series): when
+    // this publish pushes only one family, the other's stale top-level
+    // season registrations would otherwise survive forever.
+    const familyFiles = [
+      `userbouquet.${bouquetFileBase(cfg.bouquetName)}.tv`,
+      `userbouquet.${bouquetFileBase(cfg.seriesBouquetName)}.tv`,
+    ];
+    const scrubFiles = [...new Set(familyFiles)].filter((file) => file !== bouquet.fileName);
+    const patched = patchBouquetsTv(bouquetsTv || '', bouquet.fileName, scrubFiles);
     if (patched.changed) {
       transport.writeAtomic('bouquets.tv', patched.text);
       log.info('enigma2', 'bouquets.tv patched with our entry; existing bouquets preserved', { via: transportName });

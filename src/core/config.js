@@ -176,6 +176,12 @@ export const DEFAULTS = {
     searchWaitMs: Number(process.env.SEARCH_WAIT_MS || 12000),
     /** Probe every candidate with ffprobe before offering it (recommended). */
     probeCandidates: String(process.env.PROBE_CANDIDATES || 'true').toLowerCase() !== 'false',
+    /**
+     * Minutes between automatic source checks: every source is searched once
+     * and leaves Search while it returns no results, coming back when a later
+     * check finds results again. 0 turns the check off.
+     */
+    sourceCheckIntervalMinutes: Number(process.env.SOURCE_CHECK_INTERVAL_MINUTES || 15),
     maxCandidates: Number(process.env.MAX_CANDIDATES || 12),
     /** Optional FlareSolverr / external extractor (see docs). */
     flaresolverrUrl: process.env.FLARESOLVERR_URL || '',

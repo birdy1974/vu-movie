@@ -204,4 +204,29 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.status()['state'], 'importing', self.status())
         self.assertTrue(self.importer.running)
 
+    def test_decoded_url_ref_still_validates(self):
+        # A reference Enigma2 re-serialised with the URL decoded (raw colons
+        # instead of %3a) must still match the published item by identity+URL.
+        item_ref = '5002:0:1:0001:0000:0000:0:0:0:0:http%3a//nas%3a8080/movie.ts:Movie'
+        file_ref = '5002:0:1:0001:0000:0000:0:0:0:0:http://nas:8080/movie.ts:Movie'
+        with open(os.path.join(self.tmp.name, 'userbouquet.vu-movie.tv'), 'w') as f:
+            f.write('#SERVICE ' + file_ref + '\n')
+        with open(bridge.DATA, 'w') as f:
+            json.dump({'version': 1, 'requestId': 'decoded', 'bouquetFile': 'userbouquet.vu-movie.tv',
+                       'items': [{'id': 'm', 'ref': item_ref, 'title': 'Movie', 'plot': 'p'}]}, f)
+        with open(bridge.REQUEST, 'w') as f: json.dump({'id': 'decoded'}, f)
+        self.worker.tick()
+        self.assertEqual(self.status()['state'], 'importing', self.status())
+        self.assertTrue(self.importer.running)
+
+    def test_unreadable_foreign_bouquet_does_not_block(self):
+        # A foreign bouquet file with undecodable bytes must not fail the
+        # whole validation (and with it every import).
+        self.publish('foreign-garbage')
+        with open(os.path.join(self.tmp.name, 'userbouquet.broken.tv'), 'wb') as f:
+            f.write(b'\xff\xfe garbage \x80\x81\n#SERVICE 4097:0:1:0009:0000:0000:0:0:0:0::Other\n')
+        self.worker.tick()
+        self.assertEqual(self.status()['state'], 'importing', self.status())
+        self.assertTrue(self.importer.running)
+
 if __name__ == '__main__': unittest.main()

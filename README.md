@@ -1064,6 +1064,7 @@ The ones that matter most on a DS918+:
 | `DEFAULT_FPS` | `25` | fixed output rate for the requested live-transcode profile |
 | `VAAPI_DEVICE` | `/dev/dri/renderD128` | passed through by `docker-compose.yml` |
 | `BROWSER_CONCURRENCY` | `1` | one headless Chromium is ~300 MB |
+| `SOURCE_CHECK_INTERVAL_MINUTES` | `15` | every N minutes **every** source — disabled ones included — is searched once: results enable it, no results disable it until a later check finds results again (a source that errors during a normal search also sits out the next one). `0` turns the periodic check off. Also in Settings → Scraper |
 | `SEARCH_WAIT_MS` | `12000` | how long a search page may take to render its result cards (recipes can override it per source with `search.waitMs`); the search stops as soon as the cards stop growing |
 | `DB_SLOW_QUERY_MS` | `1500` | warns when one query is slower; the first read after a start is cold-disk I/O, not a database fault |
 | `ENIGMA2_HOST` | — | your Duo2, e.g. `192.168.1.50` |

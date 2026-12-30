@@ -119,30 +119,31 @@ export async function publishPlaylist(baseUrl, { dryRun = false, serviceType = n
 
     let epg = null;
     if (result.ok && !dryRun) {
-      if (!movieResult.reloadOk && !seriesResult.skipped) {
-        epg = { state: 'error', message: 'Bouquet uploaded but reload failed; EPG import not requested. Restore OpenWebif and push again.' };
-      } else {
-        try {
-          // The pushed bouquets carry the enriched entries (with their season
-          // status): the EPG title is paired with the service entries the
-          // bouquet actually recorded, so the status rides the EPG too.
-          const epgBouquets = [
-            movieResult.bouquet,
-            ...(seriesResult.bouquet ? [seriesResult.bouquet] : []),
-          ].filter((bouquet) => bouquet && bouquet.text);
-          epg = pushPlaylistEpg(publishEntries, epgBouquets, getConfig().enigma2, transportForEpg ? { transportFor: transportForEpg } : {});
-          const missing = publishEntries.filter((entry) => !String(entry.plot || '').trim()).length;
-          epg.plots = { total: publishEntries.length, missing };
-          if (missing && providersConfigured()) {
-            epg.message += ` ${missing} of ${publishEntries.length} plots are still missing; they are being looked up in the background — push again later to publish them.`;
-            backfillStoredPlots({ reason: 'bouquet-push' }).catch(() => {});
-          } else if (missing) {
-            epg.message += ` ${missing} of ${publishEntries.length} entries have no plot (no TMDB/OMDB key in Settings → Metadata).`;
-          }
-        } catch (err) {
-          epg = { state: 'error', message: `Bouquet pushed, but EPG setup failed: ${errorText(err)}` };
-          log.warn('playlist', 'playlist EPG update failed', { error: errorText(err) });
+      // No servicelistreload gate: the receiver helper validates the bouquet
+      // *files on disk* and EPGImport maps by service identity, neither of
+      // which needs the reload — the box catches up on its next reload or
+      // restart. Gating on reloadOk left boxes whose reload endpoints differ
+      // with bouquets but never any EPG (and no obvious error).
+      try {
+        // The pushed bouquets carry the enriched entries (with their season
+        // status): the EPG title is paired with the service entries the
+        // bouquet actually recorded, so the status rides the EPG too.
+        const epgBouquets = [
+          movieResult.bouquet,
+          ...(seriesResult.bouquet ? [seriesResult.bouquet] : []),
+        ].filter((bouquet) => bouquet && bouquet.text);
+        epg = pushPlaylistEpg(publishEntries, epgBouquets, getConfig().enigma2, transportForEpg ? { transportFor: transportForEpg } : {});
+        const missing = publishEntries.filter((entry) => !String(entry.plot || '').trim()).length;
+        epg.plots = { total: publishEntries.length, missing };
+        if (missing && providersConfigured()) {
+          epg.message += ` ${missing} of ${publishEntries.length} plots are still missing; they are being looked up in the background — push again later to publish them.`;
+          backfillStoredPlots({ reason: 'bouquet-push' }).catch(() => {});
+        } else if (missing) {
+          epg.message += ` ${missing} of ${publishEntries.length} entries have no plot (no TMDB/OMDB key in Settings → Metadata).`;
         }
+      } catch (err) {
+        epg = { state: 'error', message: `Bouquet pushed, but EPG setup failed: ${errorText(err)}` };
+        log.warn('playlist', 'playlist EPG update failed', { error: errorText(err) });
       }
     }
     return { built, warnings, result, epg };

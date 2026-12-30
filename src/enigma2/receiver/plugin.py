@@ -7,6 +7,10 @@ import os
 import sys
 import time
 from xml.sax.saxutils import escape, quoteattr
+try:
+    from urllib.parse import unquote
+except ImportError:
+    from urllib import unquote
 from enigma import eTimer
 from Plugins.Plugin import PluginDescriptor
 
@@ -86,12 +90,30 @@ def validate_bouquets(data):
     own = dict((epg_identity(item['ref']), item['ref']) for item in data['items'])
     if None in own or len(own) != len(data['items']):
         raise RuntimeError('Duplicate or invalid vu-movie EPG identities.')
+    def ref_url(ref):
+        parts = ref.split(':')
+        if len(parts) <= 10:
+            return ''
+        # Our refs carry the URL percent-encoded in parts[10]; a reference
+        # re-serialised by Enigma2 may have it decoded (raw colons inside),
+        # so rejoin everything between the fixed fields and the name, then
+        # unquote for comparison.
+        url = ':'.join(parts[10:-1]) if len(parts) > 11 else parts[10]
+        return unquote(url)
+
     actual_by_file = {}
     for filename in os.listdir(BOUQUET_DIR):
         if not filename.startswith('userbouquet.') or not filename.endswith(('.tv', '.radio')):
             continue
-        with io.open(os.path.join(BOUQUET_DIR, filename), 'r', encoding='utf-8') as handle:
-            refs = [line.strip()[9:] for line in handle if line.startswith('#SERVICE ')]
+        try:
+            with io.open(os.path.join(BOUQUET_DIR, filename), 'r', encoding='utf-8', errors='replace') as handle:
+                refs = [line.strip()[9:] for line in handle if line.startswith('#SERVICE ')]
+        except Exception:
+            # An unreadable foreign bouquet must not block our import;
+            # ours records no services (and fails the missing check below).
+            if filename in names:
+                actual_by_file[filename] = []
+            continue
         if filename in names:
             actual_by_file[filename] = [ref for ref in refs if epg_identity(ref) is not None]
             continue
@@ -99,9 +121,7 @@ def validate_bouquets(data):
             key = epg_identity(ref)
             if key not in own:
                 continue
-            other_parts = ref.split(':')
-            own_parts = own[key].split(':')
-            if len(other_parts) > 10 and len(own_parts) > 10 and other_parts[10] and other_parts[10] == own_parts[10]:
+            if ref_url(ref) and ref_url(ref) == ref_url(own[key]):
                 continue
             raise RuntimeError('EPG identity also used by %s; refusing to replace another service EPG.' % filename)
     if any(name not in actual_by_file for name in names):
@@ -117,8 +137,7 @@ def validate_bouquets(data):
     # re-serialises references when it rewrites a bouquet file (different
     # hex casing), which must not look like the bouquet changed.
     def service_key(ref):
-        parts = ref.split(':')
-        return (epg_identity(ref), parts[10] if len(parts) > 10 else '')
+        return (epg_identity(ref), ref_url(ref))
     actual_keys = [service_key(ref) for ref in actual]
     position = 0
     for item in data['items']:

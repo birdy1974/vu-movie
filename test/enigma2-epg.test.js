@@ -73,6 +73,28 @@ test('EPG collisions ignore service type and namespace, and never overwrite anot
   assert.deepEqual(externalEpgCollisions(items, bouquet, receiver), []);
 });
 
+test('EPG collision scan skips an unreadable foreign bouquet instead of failing the push', () => {
+  const items = epgItems(entries, bouquet);
+  const parts = items[0].ref.split(':');
+  parts[0] = '4097'; parts[6] = 'ABCD0000'; parts[10] = 'http%3a//other/stream';
+  const files = new Map([
+    ['userbouquet.broken.tv', '#SERVICE 1:0:19:0001:0000:0000:0:0:0:0::Broken'],
+    ['userbouquet.other.tv', `#SERVICE ${parts.join(':')}`],
+  ]);
+  const receiver = {
+    list: () => new Set(files.keys()),
+    read: (name) => {
+      if (name === 'userbouquet.broken.tv') throw new Error('FTP read failed');
+      return files.get(name);
+    },
+  };
+  // The broken file is skipped; the readable collision is still reported,
+  // and the scan itself never throws into the push.
+  const colliding = externalEpgCollisions(items, bouquet, receiver);
+  assert.equal(colliding.length, 1);
+  assert.equal(colliding[0].externalBouquet, 'userbouquet.other.tv');
+});
+
 function fakeReceiver() {
   const files = new Map([['/etc/enigma2', new Map()], [EPG_DIR, new Map()], [HELPER_DIR, new Map()], [STATUS_DIR, new Map()]]);
   const writes = [];
