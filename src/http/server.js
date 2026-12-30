@@ -446,8 +446,9 @@ export function createApp() {
     const urls = store.urlsFor(stream, baseUrlFrom(req));
     const resolution = store.resolutionFor(stream);
     const videoCodec = stream.upstream?.probe?.video?.codec || '';
+    const audioLabel = store.audioLabelFor(stream) || '';
     const durationSec = Number(stream.upstream?.probe?.durationSec) || Number(stream.upstream?.durationSec) || 0;
-    const metaLine = [resolution, videoCodec, durationSec ? `${Math.round(durationSec / 60)} min` : '']
+    const metaLine = [resolution, videoCodec, audioLabel, durationSec ? `${Math.round(durationSec / 60)} min` : '']
       .filter(Boolean).join(' · ');
     const tsUrlJson = JSON.stringify(urls.ts).replace(/</g, '\\u003c');
     const webUrlJson = JSON.stringify(urls.web).replace(/</g, '\\u003c');
@@ -465,7 +466,7 @@ VLC link (keeps subtitles): <code>${escapeHtml(urls.ts)}</code> · <a href="${ur
 <script>(()=>{const video=document.getElementById('video');const status=document.getElementById('status');
 const web=window.VMWebCodecs?VMWebCodecs.previewUrl(${webUrlJson}):${webUrlJson};
 document.getElementById('weburl').textContent=web;let failed=false;
-if(window.mpegts&&window.mpegts.isSupported()){const player=window.mpegts.createPlayer({type:'mpegts',isLive:true,url:web},{enableWorker:true,lazyLoad:false,liveBufferLatencyChasing:true});player.attachMediaElement(video);player.on(window.mpegts.Events.ERROR,(type,detail,info)=>{failed=true;const reason=String((info&&info.msg)||detail||type||'');status.textContent='Playback failed: '+(/endOfStream before demuxer|COULD_NOT_OPEN|not supported/i.test(reason)?'the relay sent no playable video — the source did not start (dead mirror, expired link, or ffmpeg unavailable)':reason)+'. Try VLC — it keeps the subtitles too.'});player.load();player.play().catch(()=>{if(!failed)status.textContent='ready — press Play to start'});video.addEventListener('playing',()=>{status.textContent='playing'},{once:true});window.addEventListener('beforeunload',()=>{try{player.destroy()}catch{}})}else{video.src=web;status.textContent='native browser playback fallback (no subtitles)';video.play().catch(()=>{})}})();</script>
+if(window.mpegts&&window.mpegts.isSupported()){const player=window.mpegts.createPlayer({type:'mpegts',isLive:true,url:web},{enableWorker:true,lazyLoad:false,liveBufferLatencyChasing:true});player.attachMediaElement(video);player.on(window.mpegts.Events.ERROR,(type,detail,info)=>{failed=true;const reason=String((info&&info.msg)||detail||type||'');status.textContent='Playback failed: '+(/endOfStream before demuxer|COULD_NOT_OPEN|not supported/i.test(reason)?'the relay sent no playable video — the source did not start (dead mirror, expired link, or ffmpeg unavailable)':reason)+'. Try VLC — it keeps the subtitles too.'});player.load();const retryMuted=()=>{video.muted=true;const p=player.play();if(p&&p.catch)p.catch(()=>{if(!failed)status.textContent='ready — press Play to start'})};player.play().catch(()=>{if(!failed)retryMuted()});video.addEventListener('playing',()=>{status.textContent=video.muted?'playing muted — use the speaker control to unmute':'playing'},{once:true});window.addEventListener('beforeunload',()=>{try{player.destroy()}catch{}})}else{video.src=web;status.textContent='native browser playback fallback (no subtitles)';video.play().catch(()=>{video.muted=true;const p=video.play();if(p&&p.catch)p.catch(()=>{})})}})();</script>
 </body></html>`);
   });
 

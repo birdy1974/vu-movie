@@ -1096,3 +1096,71 @@ test('hls routes refuse the wrong proxy kind and unknown references', async () =
     proxy.server.close();
   }
 });
+
+test('hls proxy filters the master to the chosen rendition — with its audio group', async () => {
+  // A separate-audio master (Cinezo shape): the stored upstream is the
+  // master and the picked quality is recorded as the rendition. The proxy
+  // must hand ffmpeg only that variant, plus the audio rendition it
+  // references — filtering the variant out replaced the sound with silence.
+  const seg720 = pseudoBytes(2048, 72);
+  const seg1080 = pseudoBytes(2048, 73);
+  const audioSeg = pseudoBytes(1024, 74);
+  const files = new Map();
+  const cdn = await startTruncatingCdn(files);
+  const root = `http://127.0.0.1:${cdn.port}/hls/movie`;
+  const masterText = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Dutch",LANGUAGE="nl",URI="audio.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,AUDIO="aud"',
+    '1080.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720,AUDIO="aud"',
+    '720.m3u8',
+    '',
+  ].join('\n');
+  const mediaFor = (seg) => [
+    '#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:10',
+    '#EXTINF:9.0,', seg, '#EXT-X-ENDLIST', '',
+  ].join('\n');
+  files.set('/hls/movie/master.m3u8', { buf: Buffer.from(masterText), type: HLS_MIME });
+  files.set('/hls/movie/720.m3u8', { buf: Buffer.from(mediaFor('seg720.m4s')), type: HLS_MIME });
+  files.set('/hls/movie/1080.m3u8', { buf: Buffer.from(mediaFor('seg1080.m4s')), type: HLS_MIME });
+  files.set('/hls/movie/audio.m3u8', { buf: Buffer.from(mediaFor('audio-seg.m4s')), type: HLS_MIME });
+  files.set('/hls/movie/seg720.m4s', { buf: seg720, type: 'video/mp4' });
+  files.set('/hls/movie/seg1080.m4s', { buf: seg1080, type: 'video/mp4' });
+  files.set('/hls/movie/audio-seg.m4s', { buf: audioSeg, type: 'audio/mp4' });
+
+  const proxy = await startProxyApp();
+  const session = await createUpstreamProxy({
+    streamId: 'test-hls-variant-filter',
+    url: `${root}/master.m3u8`,
+    headers: {},
+    kind: 'hls',
+    baseOverride: proxy.base,
+    variantUrl: `${root}/720.m3u8`,
+  });
+  try {
+    const rootRes = await get(session.inputUrl);
+    assert.equal(rootRes.status, 200);
+    const text = rootRes.body.toString('utf8');
+    assert.equal((text.match(/#EXT-X-STREAM-INF/g) || []).length, 1, 'one variant survives the filter');
+    assert.ok(text.includes('TYPE=AUDIO'), 'the audio rendition stays in the filtered master');
+    const bareLines = text.split(/\r?\n/).filter((l) => l && !l.startsWith('#'));
+    assert.equal(bareLines.length, 1, 'exactly the chosen variant playlist is referenced');
+    // The chosen variant's segments are the 720 ones, and the audio
+    // rendition resolves to its own segment bytes.
+    const variantPlaylist = await get(bareLines[0]);
+    const segUrl = variantPlaylist.body.toString('utf8').split(/\r?\n/).find((l) => l && !l.startsWith('#'));
+    const segRes = await get(segUrl);
+    assert.ok(segRes.body.equals(seg720), 'the 720 rendition is the one being played');
+    const audioUri = /URI="([^"]+)"/.exec(text.split(/\r?\n/).find((l) => l.includes('#EXT-X-MEDIA')))[1];
+    const audioPlaylist = await get(audioUri);
+    const audioSegUrl = audioPlaylist.body.toString('utf8').split(/\r?\n/).find((l) => l && !l.startsWith('#'));
+    const audioSegRes = await get(audioSegUrl);
+    assert.ok(audioSegRes.body.equals(audioSeg), 'the audio rendition is reachable through the proxy');
+  } finally {
+    closeUpstreamProxy(session, 'test done');
+    cdn.server.close();
+    proxy.server.close();
+  }
+});

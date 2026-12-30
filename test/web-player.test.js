@@ -85,6 +85,19 @@ test('the web player serves the enabled playlist via the token link and the admi
   assert.ok(html.includes('/player.js') && html.includes('web player'), 'the shell loads the player script');
   assert.ok(html.includes('/vendor/mpegts.js') && html.includes('/web-codecs.js'), 'and the existing playback stack');
 
+  // The per-stream /watch page says the same about the sound and, like
+  // player.js and the playlist preview, retries muted when the browser
+  // blocks autoplay-with-sound instead of leaving a dead "press Play".
+  const watch = await fetch(`${base}/watch/${scope.token}`);
+  assert.equal(watch.status, 200);
+  const watchHtml = await watch.text();
+  assert.ok(watchHtml.includes('1920×800') && watchHtml.includes('AAC'), 'the watch meta line names the audio');
+  assert.ok(watchHtml.includes('video.muted=true'), 'the watch page retries muted autoplay');
+  for (const file of ['public/playlist.js']) {
+    const js = fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
+    assert.ok(js.includes('video.muted = true'), `${file} retries muted autoplay`);
+  }
+
   const wrong = await fetch(`${base}/pl/not-the-token/player`);
   assert.equal(wrong.status, 404, 'a wrong token gets nothing');
   const wrongData = await fetch(`${base}/pl/not-the-token/player.json`);
@@ -101,6 +114,8 @@ test('the web player serves the enabled playlist via the token link and the admi
   assert.equal(film.resolution, '1920×800');
   assert.equal(film.quality, '1080p');
   assert.equal(film.videoCodec, 'h264');
+  assert.equal(film.audio, 'AAC', 'the web player data carries the audio label');
+  assert.equal(film.audioCodec, 'aac');
   assert.equal(film.durationSec, 7200);
   assert.ok(film.poster.startsWith('/api/poster?'), 'posters ride the signed proxy, never a raw hotlink');
   assert.ok(film.urls.web.endsWith('.ts.web'), 'the browser slot is the play URL');
@@ -114,6 +129,11 @@ test('the web player serves the enabled playlist via the token link and the admi
   assert.equal(apiData.urls.player, `${base}/pl/${token}/player`);
   const apiFilm = apiData.items.find((item) => item.streamId === scope.id);
   assert.equal(apiFilm.resolution, '1920×800');
+  assert.equal(apiFilm.audio, 'AAC', 'the admin playlist API carries the audio label for the web player');
+  // The player page itself renders the label on its cards and now-playing
+  // meta — receiving it in the JSON but never showing it was half the bug.
+  const playerJs = fs.readFileSync(new URL('../public/player.js', import.meta.url), 'utf8');
+  assert.ok(playerJs.includes("item.audio || ''"), 'player.js shows the audio on cards/meta');
   assert.equal(apiFilm.width, 1920);
 
   // The admin entry is the same shell via the static file.

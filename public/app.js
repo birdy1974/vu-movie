@@ -1288,16 +1288,7 @@ async function previewGroup(group, button = null) {
         poster: group.poster || entry.poster || '',
         description: entry.description || '',
         sourceId: winner.sourceId || entry.sourceId || '',
-        candidate: {
-          url: winner.url,
-          quality: winner.quality,
-          label: winner.label,
-          sourceId: winner.sourceId || entry.sourceId,
-          kind: winner.kind,
-          headers: winner.headers,
-          variants: winner.variants,
-          probe: winner.probe,
-        },
+        candidate: candidatePayload(winner, entry.sourceId),
         season: isSeries ? season : null,
         episode: isSeries ? episode : null,
         ephemeral: true,
@@ -1521,12 +1512,59 @@ async function openSearchMetadata(group) {
 }
 
 
+/** The audio a format card can honestly show: the probe's first track, else the master's audio rendition metadata. */
+function candidateAudioText(candidate) {
+  const probe = candidate?.probe || null;
+  const firstAudio = Array.isArray(probe?.audio) ? probe.audio[0] : probe?.audio;
+  if (firstAudio) return `${firstAudio.codec || '?'}${firstAudio.channels ? ` ${firstAudio.channels}ch` : ''}`;
+  const rendition = (candidate?.audios || candidate?.audioRenditions || [])[0];
+  if (rendition) {
+    const label = rendition.name || rendition.language || 'audio';
+    return rendition.channels ? `${label} ${rendition.channels}` : label;
+  }
+  return '';
+}
+
+/**
+ * The candidate as POST /api/streams expects it. The HLS master fields ride
+ * along: when the sound lives in separate renditions the server must store
+ * the master (not the silent variant) as the upstream, with the picked
+ * rendition recorded — dropping them here is what made those titles play
+ * without sound.
+ */
+function candidatePayload(candidate, sourceId = '') {
+  return {
+    url: candidate.url,
+    quality: candidate.quality,
+    label: candidate.label,
+    sourceId: candidate.sourceId || sourceId,
+    kind: candidate.kind,
+    headers: candidate.headers,
+    variants: candidate.variants,
+    probe: candidate.probe,
+    masterUrl: candidate.masterUrl || null,
+    variantUrl: candidate.variantUrl || null,
+    audios: candidate.audios || null,
+    audioRenditions: candidate.audioRenditions || candidate.audios || null,
+    width: candidate.width || null,
+    height: candidate.height || null,
+    _fromMaster: candidate._fromMaster || null,
+  };
+}
+
 /**
  * HLS resolvers return one master candidate with its renditions in `variants`.
  * A master URL leaves the bitrate choice to FFmpeg (normally the largest one),
  * which made the Search panel look as if only one quality existed. Turn every
  * rendition into a real selectable candidate so the URL stored in the playlist
  * is the exact quality the user picked.
+ *
+ * The exception is a variant whose sound is a separate `#EXT-X-MEDIA` audio
+ * rendition: its media playlist carries picture only, so storing *its* URL
+ * as the upstream played silently (the Cinezo family). Those keep the
+ * master URL with the rendition recorded as `variantUrl`; the relay's
+ * upstream proxy filters the master to that rendition — audio included —
+ * at playback. Muxed variants keep their exact URL, as before.
  */
 function expandCandidateQualities(candidates = []) {
   const expanded = [];
@@ -1543,10 +1581,18 @@ function expandCandidateQualities(candidates = []) {
       const sourceVideo = candidate.probe?.video || null;
       const width = Number(variant.width)
         || (height && sourceVideo?.width && sourceVideo?.height ? Math.round((sourceVideo.width / sourceVideo.height) * height) : null);
+      const audios = Array.isArray(variant.audios) && variant.audios.length
+        ? variant.audios
+        : (Array.isArray(candidate.audios) ? candidate.audios : []);
+      const separateAudio = audios.length > 0;
       expanded.push({
         ...candidate,
         ...variant,
-        url: variant.url,
+        url: separateAudio ? candidate.url : variant.url,
+        masterUrl: candidate.url,
+        variantUrl: variant.url,
+        audios: separateAudio ? audios : [],
+        audioRenditions: separateAudio ? audios : [],
         quality: variant.quality || (height ? `${height}p` : candidate.quality),
         label: variant.label || variant.name || (height ? `${height}p` : candidate.label),
         width: width || Number(variant.width) || null,
@@ -1571,8 +1617,10 @@ function expandCandidateQualities(candidates = []) {
   }
   const seen = new Set();
   return expanded.filter((candidate) => {
-    const key = String(candidate?.url || '');
-    if (!key || seen.has(key)) return false;
+    // Several expanded qualities can now share the master URL (separate
+    // audio): they differ by the rendition they picked.
+    const key = [candidate?.url || '', candidate?.variantUrl || '', candidate?.height || candidate?.quality || ''].join('|');
+    if (!candidate?.url || seen.has(key)) return false;
     seen.add(key);
     return true;
   }).sort((a, b) => {
@@ -1587,8 +1635,7 @@ function expandCandidateQualities(candidates = []) {
 function candidateMarkup(candidate, index, meta = {}) {
   const probe = candidate.probe || null;
   const video = probe?.video ? `${probe.video.codec || '?'}${probe.video.fps ? ` ${probe.video.fps}fps` : ''}` : '';
-  const firstAudio = Array.isArray(probe?.audio) ? probe.audio[0] : probe?.audio;
-  const audio = firstAudio ? `${firstAudio.codec || '?'}${firstAudio.channels ? ` ${firstAudio.channels}ch` : ''}` : '';
+  const audio = candidateAudioText(candidate);
   const bitrate = Number(candidate.bandwidth) || Number(probe?.bitrate) || 0;
   const ok = candidate.ok !== false;
   const error = candidate.error || null;
@@ -1817,16 +1864,7 @@ async function addCandidateToPlaylist(index, { candidate: override = null, seaso
       poster: selection.poster || entry.poster || '',
       description: entry.description || '',
       sourceId: candidate.sourceId || entry.sourceId || '',
-      candidate: {
-        url: candidate.url,
-        quality: candidate.quality,
-        label: candidate.label,
-        sourceId: candidate.sourceId || entry.sourceId,
-        kind: candidate.kind,
-        headers: candidate.headers,
-        variants: candidate.variants,
-        probe: candidate.probe,
-      },
+      candidate: candidatePayload(candidate, entry.sourceId),
       season: isSeries ? se : (selection.season || null),
       episode: isSeries ? ep : (selection.episode || null),
     };
@@ -2659,8 +2697,7 @@ function seriesEpisodeGroupMarkup(group, providerCount = null) {
 function seriesCandidateMarkup(candidate, key, index) {
   const probe = candidate.probe || null;
   const video = probe?.video ? `${probe.video.codec || '?'}${probe.video.fps ? ` ${probe.video.fps}fps` : ''}` : '';
-  const firstAudio = Array.isArray(probe?.audio) ? probe.audio[0] : probe?.audio;
-  const audio = firstAudio ? `${firstAudio.codec || '?'}${firstAudio.channels ? ` ${firstAudio.channels}ch` : ''}` : '';
+  const audio = candidateAudioText(candidate);
   const bitrate = Number(candidate.bandwidth) || Number(probe?.bitrate) || 0;
   const ok = candidate.ok !== false;
   const quality = fmtResolution(candidate) || candidate.quality || candidate.label || 'format';
@@ -5153,7 +5190,7 @@ async function mobileAdd(index) {
       poster: group.poster || entry.poster || '',
       description: entry.description || '',
       sourceId: candidate.sourceId || entry.sourceId || '',
-      candidate: { url: candidate.url, quality: candidate.quality, label: candidate.label, sourceId: candidate.sourceId || entry.sourceId, kind: candidate.kind, headers: candidate.headers, variants: candidate.variants, probe: candidate.probe },
+      candidate: candidatePayload(candidate, entry.sourceId),
     });
     await VMPlaylist.refresh({ render: false });
     refreshMobile();
@@ -5554,16 +5591,7 @@ async function mobAddSeriesCandidate(candidate, season, episode, button = null) 
         poster: group.poster || entry.poster || '',
         description: entry.description || '',
         sourceId: candidate.sourceId || entry.sourceId || '',
-        candidate: {
-          url: candidate.url,
-          quality: candidate.quality,
-          label: candidate.label,
-          sourceId: candidate.sourceId || entry.sourceId,
-          kind: candidate.kind,
-          headers: candidate.headers,
-          variants: candidate.variants,
-          probe: candidate.probe,
-        },
+        candidate: candidatePayload(candidate, entry.sourceId),
         season: se,
         episode: ep,
     });

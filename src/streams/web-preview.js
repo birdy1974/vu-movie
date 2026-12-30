@@ -99,11 +99,53 @@ function firstTracks(probe = {}) {
   return { video, audio };
 }
 
+/** Rendition metadata (`codecs: "mp4a.40.2"`) → the ffprobe codec name. */
+function renditionAudioCodec(rendition) {
+  const tokens = String(rendition?.codecs || '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const token = tokens.find((t) => /^(mp4a|ac-3|ec-3|mp3|opus|flac|vorbis|dts)/.test(t)) || tokens[0] || '';
+  if (token.startsWith('mp4a')) return 'aac';
+  if (token.startsWith('ac-3')) return 'ac3';
+  if (token.startsWith('ec-3')) return 'eac3';
+  return token.split('.')[0] || null;
+}
+
+/**
+ * Probe-shaped audio tracks from an HLS master's separate renditions, for
+ * when the stored probe was taken from the video variant alone and so
+ * (wrongly) reports a silent movie. Already-normalised tracks (from
+ * `store.audioTracksFor`) pass through untouched.
+ */
+function renditionAudioTracks(renditions) {
+  if (!Array.isArray(renditions)) return [];
+  return renditions.map((rendition) => {
+    if (!rendition || typeof rendition !== 'object') return null;
+    // Probe-shaped tracks (from store.audioTracksFor) carry codec/channels
+    // and no URL; rendition metadata carries a URL and a CODECS string.
+    const fromProbe = (rendition.codec !== undefined || rendition.channels !== undefined)
+      && !renditionAudioCodec(rendition);
+    const codec = fromProbe ? rendition.codec : renditionAudioCodec(rendition);
+    const channels = fromProbe
+      ? Number(rendition.channels) || null
+      : (rendition.channels === '5.1' ? 6 : rendition.channels === '7.1' ? 8 : Number(rendition.channels) || null);
+    const track = {
+      codec: codec || null,
+      channels,
+      language: rendition.language || null,
+      title: rendition.title || rendition.name || null,
+    };
+    return (track.codec || track.channels || track.language || track.title) ? track : null;
+  }).filter(Boolean);
+}
+
 /**
  * Decide the web-preview profile.
  *
  * @param {object} input
  *   `probe`         — the stream's own ffprobe result (video/audio/subtitles)
+ *   `audioRenditions` — the master's separate audio renditions (or tracks
+ *                     already derived from them) when the probe found no
+ *                     audio: the sound exists, so the decision must not
+ *                     conclude "silent" from a video-only probe.
  *   `videoCodecs`   — families the browser reported (`['avc1','hvc1']`)
  *   `audioCodecs`   — families the browser reported (`['mp4a','ac-3']`)
  *   `reported`      — whether the browser actually answered (a client that sends
@@ -111,10 +153,15 @@ function firstTracks(probe = {}) {
  * @returns `{ profile, decisions }` — `profile` are the overrides to merge into
  *   the session's profile, `decisions` explains them for the log and the UI.
  */
-export function decideWebProfile({ probe = {}, videoCodecs = [], audioCodecs = [], reported = true } = {}) {
+export function decideWebProfile({ probe = {}, videoCodecs = [], audioCodecs = [], reported = true, audioRenditions = [] } = {}) {
   const video = parseCodecList(videoCodecs);
   const audio = parseCodecList(audioCodecs);
-  const { video: sourceVideo, audio: sourceAudios } = firstTracks(probe);
+  const { video: sourceVideo, audio: probedAudios } = firstTracks(probe);
+  // A probe taken from a video-only HLS variant reports no audio although
+  // the master carries separate renditions. Those renditions *are* the
+  // movie's sound: decide on them (copy only what the browser plays,
+  // transcode the rest) instead of signing off a silent preview.
+  const sourceAudios = probedAudios.length ? probedAudios : renditionAudioTracks(audioRenditions);
   const videoCodec = sourceVideo?.codec || null;
   // The first audio track drives the label/description; every track is mapped
   // to the output, so the copy decision has to cover all of them.
@@ -233,5 +280,5 @@ export function describeWebDecisions(decisions) {
 
 export default {
   VIDEO_FAMILIES, AUDIO_FAMILIES, parseCodecList, videoFamily, audioFamily,
-  supportsFamily, decideWebProfile, describeWebDecisions,
+  supportsFamily, decideWebProfile, describeWebDecisions, renditionAudioTracks,
 };

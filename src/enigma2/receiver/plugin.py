@@ -109,8 +109,25 @@ def validate_bouquets(data):
     actual = []
     for name in names:
         actual.extend(actual_by_file[name])
-    if actual != [item['ref'] for item in data['items']]:
-        raise RuntimeError('The vu-movie bouquet changed since the EPG push; push the playlist again.')
+    # Every published item must still be in the bouquet, in the published
+    # order — but a bouquet service WITHOUT an EPG item is fine: the push
+    # may deliberately have left one out (e.g. its identity collides with
+    # another bouquet's service), and it simply shows no EPG. Compare by
+    # parsed identity + URL, not the raw reference string: Enigma2
+    # re-serialises references when it rewrites a bouquet file (different
+    # hex casing), which must not look like the bouquet changed.
+    def service_key(ref):
+        parts = ref.split(':')
+        return (epg_identity(ref), parts[10] if len(parts) > 10 else '')
+    actual_keys = [service_key(ref) for ref in actual]
+    position = 0
+    for item in data['items']:
+        wanted = service_key(item['ref'])
+        while position < len(actual_keys) and actual_keys[position] != wanted:
+            position += 1
+        if position >= len(actual_keys):
+            raise RuntimeError('The vu-movie bouquet changed since the EPG push; push the playlist again.')
+        position += 1
 
 
 class Bridge(object):

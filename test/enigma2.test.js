@@ -26,6 +26,25 @@ test('serviceRef builds a valid 4097 reference', () => {
   assert.ok(ref.endsWith(':Dune Part Two (2024)'));
 });
 
+test('serviceRef identities are stable per URL and unique across URLs', async () => {
+  const { epgIdentity } = await import('../src/enigma2/epg.js');
+  const identityOf = (ref) => epgIdentity(ref);
+  const a = serviceRef({ url: 'http://nas:8080/s/aaa/x.ts', name: 'A' });
+  const renamed = serviceRef({ url: 'http://nas:8080/s/aaa/x.ts', name: 'A renamed' });
+  assert.equal(identityOf(a), identityOf(renamed), 'the EPG identity follows the stream URL, not the label');
+  // 500 distinct URLs must not collide in the (sid, tsid, onid) namespace —
+  // the old 16-bit SID with tsid/onid pinned at 0 collided by the hundred
+  // and made whole EPG pushes refuse to publish.
+  const seen = new Set();
+  for (let i = 0; i < 500; i += 1) {
+    const key = identityOf(serviceRef({ url: `http://nas:8080/s/tok${i}/x.ts`, name: `T${i}` }));
+    assert.ok(!seen.has(key), `duplicate EPG identity at entry ${i}`);
+    seen.add(key);
+  }
+  // Explicit values still win over derivation.
+  assert.match(serviceRef({ url: 'http://nas/x.ts', name: 'X', sid: 0x1234, tsid: 5, onid: 6 }), /^#SERVICE 4097:0:1:1234:0005:0006:/);
+});
+
 test('buildBouquet writes NAME, entries, descriptions and season separators', () => {
   const bouquet = buildBouquet({
     name: 'vu-movie', serviceType: 4097,
@@ -76,6 +95,34 @@ test('patchBouquetsTv is idempotent', () => {
 test('patchBouquetsTv creates the file when the box has none yet', () => {
   const patched = patchBouquetsTv('', 'userbouquet.vu-movie.tv');
   assert.ok(patched.text.startsWith('#NAME User - bouquets (TV)'));
+});
+
+test('patchBouquetsTv scrubs stale season-file lines so they cannot surface top-level', () => {
+  // Season bouquets live INSIDE the main bouquet (nested FROM BOUQUET
+  // references). A season line in bouquets.tv itself shows up on the box
+  // as a top-level "<Show> S01" bouquet — older pushes (or the box
+  // rewriting bouquets.tv) could leave such lines behind, and nothing
+  // ever removed them.
+  const seeded = [
+    '#NAME User - bouquets (TV)',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.favourites.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.trinity-s01.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.trinity-s02.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.other.channel-s01.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.tv" ORDER BY bouquet',
+    '',
+  ].join('\n');
+  const patched = patchBouquetsTv(seeded, 'userbouquet.vu-series.tv');
+  assert.equal(patched.changed, true);
+  assert.ok(!patched.text.includes('trinity-s01'), 'the stale season registration is gone');
+  assert.ok(!patched.text.includes('trinity-s02'));
+  assert.equal((patched.text.match(/FROM BOUQUET "userbouquet\.vu-series\.tv"/g) || []).length, 1, 'the main bouquet is registered exactly once');
+  assert.ok(patched.text.includes('userbouquet.favourites.tv'), 'foreign bouquets stay');
+  assert.ok(patched.text.includes('userbouquet.other.channel-s01.tv'), 'another bouquet family’s nested file is not ours to scrub');
+  const again = patchBouquetsTv(patched.text, 'userbouquet.vu-series.tv');
+  assert.equal(again.changed, false, 'scrubbing is idempotent');
+  assert.equal(again.text, patched.text);
 });
 
 test('buildM3U produces a VLC friendly playlist', () => {
@@ -378,6 +425,51 @@ test('bouquet push uses FTP for files, preserves bouquets.tv, then reloads throu
   assert.ok(requests.some(({ url }) => url.includes('/web/getservices')));
   assert.ok(requests.every(({ method }) => method === 'GET'), 'OpenWebif is never sent an unsupported multipart upload');
   assert.ok(requests.every(({ url }) => !url.includes('/file?action=upload') && !url.endsWith('/web/upload')));
+});
+
+test('a push removes a stale top-level season line from bouquets.tv but keeps the season nested', async (t) => {
+  const originalFetch = globalThis.fetch;
+  const cfg = getConfig().enigma2;
+  const saved = { host: cfg.host, port: cfg.port, username: cfg.username, password: cfg.password, rootDir: cfg.rootDir, ftpPort: cfg.ftpPort, ftpEnabled: cfg.ftpEnabled };
+  Object.assign(cfg, { host: '192.168.1.50', port: 80, username: 'root', password: 'boxpw', rootDir: '/etc/enigma2', ftpPort: 21, ftpEnabled: true });
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+    Object.assign(cfg, saved);
+    resetStatusCache();
+  });
+  globalThis.fetch = async (url) => {
+    const requestUrl = String(url);
+    if (requestUrl.endsWith('/web/about')) return new Response(ABOUT_XML, { status: 200 });
+    if (requestUrl.includes('servicelistreload')) return new Response('OK', { status: 200 });
+    if (requestUrl.includes('/web/getservices')) return new Response('<e2services><e2service>fixture</e2service></e2services>', { status: 200 });
+    return new Response('not found', { status: 404 });
+  };
+  // The reported state: bouquets.tv carries BOTH the series bouquet and its
+  // season file, so the box shows "Trinity S01" at the highest level.
+  const seeded = [
+    '#NAME User - bouquets (TV)',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.tv" ORDER BY bouquet',
+    '#SERVICE 1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "userbouquet.vu-series.trinity-s01.tv" ORDER BY bouquet',
+    '',
+  ].join('\n');
+  const files = new Map([['bouquets.tv', seeded]]);
+  const fileTransport = {
+    via: 'ftp',
+    list: () => new Set(files.keys()),
+    read: (name, knownNames) => new Set(knownNames).has(name) ? files.get(name) : null,
+    writeAtomic: (name, content) => { files.set(name, content); },
+    remove: (name) => { files.delete(name); },
+  };
+  const result = await pushBouquet([
+    { title: 'Trinity S01E01', series: 'Trinity', kind: 'series', season: 1, episode: 1, url: 'http://nas:8080/s/token/t11.ts' },
+  ], { name: 'vu-series' }, { fileTransport });
+
+  assert.equal(result.ok, true);
+  const index = files.get('bouquets.tv');
+  assert.ok(!index.includes('trinity-s01'), 'the season bouquet no longer sits at the top level');
+  assert.equal((index.match(/FROM BOUQUET "userbouquet\.vu-series\.tv"/g) || []).length, 1, 'the series bouquet itself stays, exactly once');
+  assert.ok(files.get('userbouquet.vu-series.trinity-s01.tv').includes('Trinity S01E01'), 'the season file is still uploaded');
+  assert.ok(files.get('userbouquet.vu-series.tv').includes('FROM BOUQUET "userbouquet.vu-series.trinity-s01.tv"'), 'and still nested inside the series bouquet');
 });
 
 test('FTP disabled reports the real upload requirement instead of probing unsupported WebIF endpoints', async (t) => {

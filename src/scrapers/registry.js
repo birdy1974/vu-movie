@@ -20,6 +20,7 @@ import { getConfig } from '../core/config.js';
 import {
   probe, parseHlsMaster, streamKind, checkBinaries, isInitSegmentUrl,
   parseHlsMediaDuration, parseDashMediaDuration, formatResolution, audioOnlyReason,
+  audioTrackFromRendition, allHlsAudioRenditions,
 } from '../core/media.js';
 import { request, resolveUrl } from './http.js';
 import { normalizeSearchMetadata } from './metadata.js';
@@ -986,6 +987,59 @@ async function quickConnectProbe(url, { timeoutMs = 5000 } = {}) {
  * Probe candidates (ffprobe) and rank them.
  * Candidates that fail to probe are kept but flagged, so the UI can show why.
  */
+/**
+ * Merge a master's separate audio renditions into a probe that found video
+ * but no sound. Probes the default (else first) rendition of the reference
+ * variant — the chosen variant when one is known, else the top variant —
+ * and folds its audio tracks in; when that probe fails, the rendition's
+ * declared metadata (CODECS/CHANNELS/LANGUAGE) becomes the tracks instead,
+ * so the label and the web-preview decision still know there is sound and
+ * what it is. Returns the (possibly new) probe info.
+ */
+async function mergeRenditionAudio(info, variants, variantUrl, headers, timeoutMs, signal) {
+  if (!info?.video) return info;
+  const byUrl = (url) => variants.find((v) => v.url === url) || null;
+  const reference = (variantUrl && byUrl(variantUrl)) || variants[0] || null;
+  const renditions = (reference?.audios?.length ? reference.audios : allHlsAudioRenditions(variants));
+  if (!renditions.length) return info;
+  const preferred = renditions.find((r) => r.default) || renditions[0];
+  let tracks = [];
+  try {
+    const renditionInfo = await probe(preferred.url, { headers, timeoutMs });
+    if (signal?.aborted) throw Object.assign(new Error('candidate probing aborted'), { name: 'AbortError' });
+    tracks = (Array.isArray(renditionInfo?.audio) ? renditionInfo.audio : []).map((track, index) => ({
+      ...track,
+      // A rendition's LANGUAGE/CHANNELS tag what its segments rarely repeat.
+      language: track.language || (index === 0 ? preferred.language : null),
+      channels: track.channels || audioTrackFromRendition(preferred, reference?.codecs)?.channels || null,
+    }));
+  } catch (err) {
+    if (signal?.aborted || err?.name === 'AbortError') throw err;
+    tracks = [];
+  }
+  if (!tracks.length) {
+    tracks = renditions
+      .map((rendition) => audioTrackFromRendition(rendition, reference?.codecs))
+      .filter(Boolean);
+  } else if (renditions.length > 1) {
+    // Further languages are not probed one by one (each can cost seconds);
+    // their declared metadata is enough for the label and the codec
+    // decision, and the relay maps every rendition anyway.
+    const probedUrls = new Set([preferred.url]);
+    for (const rendition of renditions) {
+      if (probedUrls.has(rendition.url)) continue;
+      const track = audioTrackFromRendition(rendition, reference?.codecs);
+      if (track) tracks.push(track);
+    }
+  }
+  if (!tracks.length) return info;
+  log.info('scraper', 'HLS master carries separate audio renditions the variant probe missed — merged into the probe', {
+    renditions: renditions.length,
+    audio: tracks.map((t) => `${t.codec || '?'} ${t.channels || '?'}ch`).join(', '),
+  });
+  return { ...info, audio: tracks };
+}
+
 export async function probeCandidates(candidates, { limit = null, concurrency = 3, signal = null } = {}) {
   const cfg = getConfig();
   const list = limit ? candidates.slice(0, limit) : candidates;
@@ -1047,11 +1101,16 @@ export async function probeCandidates(candidates, { limit = null, concurrency = 
         cand.variants = variants.map((v) => ({
           ...cand,
           url: v.url,
+          variantUrl: v.url,
+          masterUrl: cand.url,
           quality: v.height ? `${v.height}p` : cand.quality,
           width: v.width || null,
           height: v.height || null,
           resolution: formatResolution(v),
           bandwidth: v.bandwidth || null,
+          codecs: v.codecs || null,
+          audios: v.audios || [],
+          audioRenditions: v.audios || [],
           label: v.name || formatResolution(v) || 'variant',
         }));
         log.info('scraper', `expanded HLS master into ${variants.length} variant(s)`, { url: truncate(cand.url, 100) });
@@ -1074,22 +1133,41 @@ export async function probeCandidates(candidates, { limit = null, concurrency = 
       // (we already fetched the master ourselves above); 8s is enough to open
       // TCP+TLS and read the first segment. Dash/file still gets 20s.
       const probeTimeoutMs = isHls ? 8000 : Math.min(20000, cfg.scraper.resolveTimeoutMs);
-      // For HLS: probe only the highest-bandwidth variant. If that works we
-      // mark the candidate playable; probing every variant was burning 15–20s
-      // per duplicate on DNS failures.
-      const probeUrl = isHls && variants.length ? variants[0].url : cand.url;
-      let info = await probe(probeUrl, { headers: cand.headers || {}, timeoutMs: probeTimeoutMs });
+      // Probe what the relay will actually open. For a master that is the
+      // master URL itself: its HLS demuxer combines the chosen variant with
+      // that variant's audio renditions. Probing the top *variant* media
+      // playlist instead (the old behaviour) structurally cannot see a
+      // separate audio rendition — the probe then reports a silent movie,
+      // and every surface built on it (playlist/bouquet audio label, the
+      // web-preview codec decision) inherits the silence. A media playlist
+      // (expandHlsVariants' [itself] shape) is probed as itself, as before.
+      const isMaster = isHls && variants.length > 0 && variants[0].url !== cand.url;
+      let info = await probe(cand.url, { headers: cand.headers || {}, timeoutMs: probeTimeoutMs });
       if (signal?.aborted) throw Object.assign(new Error('candidate probing aborted'), { name: 'AbortError' });
+
+      // Some demuxers still open only the video variant of a master. When the
+      // master (or the chosen variant) declares audio renditions and the
+      // probe found no sound, probe the default audio rendition and merge
+      // what it carries into the probe — the rendition is part of this
+      // movie, so the stored probe must say so.
+      if (isMaster && info?.video && !(Array.isArray(info.audio) && info.audio.length)) {
+        info = await mergeRenditionAudio(info, variants, cand.variantUrl || null, cand.headers || {}, probeTimeoutMs, signal);
+        if (signal?.aborted) throw Object.assign(new Error('candidate probing aborted'), { name: 'AbortError' });
+      }
 
       // A DASH→HLS bridge can expose the audio AdaptationSet as a rendition
       // with no video. parseHlsMaster sorts resolution-less renditions last, so
       // an audio-only top variant means the master declares no resolutions at
       // all and every rendition has to be asked before the master is condemned.
-      // Adopt the first rendition whose probe carries video: its media playlist
-      // becomes the direct upstream, the same shape as a single-variant master.
+      // Adopt the first rendition whose probe carries video. When that variant
+      // (or the master) has separate audio renditions the master stays the
+      // upstream — the adopted variant is recorded as the chosen rendition
+      // and the proxy filters the master to it — because the variant's own
+      // media playlist would play silently. Only a master with no rendition
+      // groups at all collapses to the variant URL, as before.
       let adoptedVideoVariant = null;
-      if (isHls && info && !info.video && variants.length > 1) {
-        for (const variant of variants.slice(1, 1 + MAX_VIDEOLESS_FALLBACK_PROBES)) {
+      if (isMaster && (!info || !info.video) && variants.length > 1) {
+        for (const variant of variants.slice(0, 1 + MAX_VIDEOLESS_FALLBACK_PROBES)) {
           const fallbackInfo = await probe(variant.url, { headers: cand.headers || {}, timeoutMs: probeTimeoutMs });
           if (signal?.aborted) throw Object.assign(new Error('candidate probing aborted'), { name: 'AbortError' });
           if (fallbackInfo?.video) {
@@ -1099,11 +1177,24 @@ export async function probeCandidates(candidates, { limit = null, concurrency = 
           }
         }
         if (adoptedVideoVariant) {
-          cand.url = adoptedVideoVariant.url;
-          cand.variants = null;
-          log.info('scraper', 'top HLS rendition was audio-only; adopted a video-bearing rendition', {
-            url: truncate(cand.url, 120), source: cand.sourceId,
-          });
+          const hasRenditionAudio = (adoptedVideoVariant.audios || []).length > 0
+            || allHlsAudioRenditions(variants).length > 0;
+          if (hasRenditionAudio) {
+            cand.masterUrl = cand.url;
+            cand.variantUrl = adoptedVideoVariant.url;
+            if (!(Array.isArray(info.audio) && info.audio.length)) {
+              info = await mergeRenditionAudio(info, variants, adoptedVideoVariant.url, cand.headers || {}, probeTimeoutMs, signal);
+            }
+            log.info('scraper', 'top HLS rendition was audio-only; adopted a video-bearing rendition of the master (audio renditions kept)', {
+              url: truncate(cand.url, 120), variant: truncate(adoptedVideoVariant.url, 120), source: cand.sourceId,
+            });
+          } else {
+            cand.url = adoptedVideoVariant.url;
+            cand.variants = null;
+            log.info('scraper', 'top HLS rendition was audio-only; adopted a video-bearing rendition', {
+              url: truncate(cand.url, 120), source: cand.sourceId,
+            });
+          }
         }
       }
 
@@ -1128,6 +1219,19 @@ export async function probeCandidates(candidates, { limit = null, concurrency = 
       // but can only crash the mandatory `-map 0:v:0` at playback.
       const audioOnly = audioOnlyReason(info);
       cand.probe = info;
+      // The master's audio renditions ride along on the candidate: the UI
+      // needs them to keep the master (not the silent variant) as the
+      // upstream, and the store keeps them for the label/preview fallbacks.
+      if (isMaster) {
+        cand.masterUrl = cand.masterUrl || cand.url;
+        const reference = (cand.variantUrl && variants.find((v) => v.url === cand.variantUrl))
+          || variants[0] || null;
+        const renditions = reference?.audios?.length ? reference.audios : allHlsAudioRenditions(variants);
+        if (renditions.length) {
+          cand.audios = renditions;
+          cand.audioRenditions = renditions;
+        }
+      }
       cand.probeMs = Date.now() - t0;
       cand.ok = Boolean(info) && !headerOnly && !audioOnly;
       if (info?.video) {
@@ -1159,6 +1263,59 @@ export async function probeCandidates(candidates, { limit = null, concurrency = 
     }
   });
   await Promise.all(workers);
+
+  // The browser sniffer records every playlist the player requests: the
+  // master, the video variant it settled on and the audio rendition, as
+  // separate candidates. The variant candidate on its own is a silent
+  // upstream (its media playlist holds picture only), so repoint any
+  // candidate that *is* a variant of a master in the same list at that
+  // master — with the variant recorded as the chosen rendition and the
+  // master's (merged) probe supplying the sound. Server-side pickers
+  // (recovery, the series scheduler) only ever see this list, so this is
+  // where their choice stops being able to go silent.
+  const masterByVariantUrl = new Map();
+  for (const cand of list) {
+    if (!Array.isArray(cand.variants)) continue;
+    const masterUrl = cand.masterUrl || cand.url;
+    for (const variant of cand.variants) {
+      if (variant?.url && !masterByVariantUrl.has(variant.url)) {
+        masterByVariantUrl.set(variant.url, { master: cand, variant, masterUrl });
+      }
+    }
+  }
+  for (const cand of list) {
+    const hit = masterByVariantUrl.get(cand.url);
+    if (!hit || hit.master === cand || cand.error === INIT_SEGMENT_ERROR) continue;
+    // Only repoint at a master that actually probed playable: if the master
+    // probe failed while the variant's succeeded, the silent variant is
+    // still the better upstream than a dead master.
+    if (!hit.master.probe?.video) continue;
+    const ownUrl = cand.url;
+    cand.variantUrl = ownUrl;
+    cand.masterUrl = hit.masterUrl;
+    cand.url = hit.masterUrl;
+    cand.variants = hit.master.variants;
+    if (hit.variant?.audios?.length) {
+      cand.audios = hit.variant.audios;
+      cand.audioRenditions = hit.variant.audios;
+    }
+    if (hit.variant?.height) cand.height = hit.variant.height;
+    if (hit.variant?.width) cand.width = hit.variant.width;
+    if (hit.variant?.height) cand.quality = `${hit.variant.height}p`;
+    if (cand.probe && hit.master.probe) {
+      cand.probe = {
+        ...cand.probe,
+        audio: cand.probe.audio?.length ? cand.probe.audio : (hit.master.probe.audio || []),
+        subtitles: cand.probe.subtitles?.length ? cand.probe.subtitles : (hit.master.probe.subtitles || []),
+        durationSec: cand.probe.durationSec || hit.master.probe.durationSec,
+      };
+    } else if (!cand.probe && hit.master.probe) {
+      cand.probe = hit.master.probe;
+    }
+    log.info('scraper', 'candidate was a video-only variant of an HLS master in the same list — repointed at the master (audio renditions kept)', {
+      variant: truncate(ownUrl, 120), master: truncate(cand.url, 120), source: cand.sourceId,
+    });
+  }
   return rankCandidates(list);
 }
 

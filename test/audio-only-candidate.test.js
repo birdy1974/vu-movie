@@ -24,6 +24,9 @@ const stub = path.join(tempDir, 'ffprobe-stub.sh');
 // The last argv is the input URL (buildFfprobeArgs puts it last). Rendition
 // URLs containing "audio" answer like an audio-only rendition; everything
 // else answers with a normal video+audio probe. Every probe is recorded.
+// The /mixed/ master itself also answers audio-only: probing now starts at
+// the master (what the relay opens), and this shape is the demuxer picking
+// the audio adaptation — the fallback loop is what must rescue it.
 fs.writeFileSync(stub, `#!/bin/sh
 if [ "$1" = "-version" ]; then
   echo "ffprobe version 5.1.9-0+deb12u1"
@@ -32,6 +35,11 @@ fi
 for arg do last="$arg"; done
 echo "$last" >> "${probeLog}"
 case "$last" in
+  *mixed/master*)
+    cat <<'JSON'
+{"format":{"format_name":"hls","duration":"6000.000000"},"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","channels":2}]}
+JSON
+    ;;
   *audio*)
     cat <<'JSON'
 {"format":{"format_name":"mov,mp4,m4a,3gp,3g2,mj2","duration":"6000.000000","size":"5000000"},"streams":[{"index":0,"codec_type":"audio","codec_name":"aac","channels":2}]}

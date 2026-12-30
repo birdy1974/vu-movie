@@ -293,3 +293,37 @@ test('the .ts.web URL is its own output type, and urlsFor advertises it', () => 
   // template (and its subtitles).
   assert.notEqual(outputTypeForPath(new URL(urls.web).pathname), outputTypeForPath(new URL(urls.ts).pathname));
 });
+
+test('a variant-only probe with separate audio renditions still previews with sound', () => {
+  // The Cinezo shape: the stored probe was taken from the video variant and
+  // reports no audio, but the master carries an AAC rendition. Deciding on
+  // the probe alone used to sign off "no audio" and preview silently.
+  const silentProbe = { ...PROBE_H264_AAC, audio: [] };
+  const rendition = { codecs: 'mp4a.40.2', channels: '2', language: 'nl', name: 'Dutch', url: 'https://cdn.example/audio.m3u8' };
+  const { decisions } = decideWebProfile({
+    probe: silentProbe,
+    audioRenditions: [rendition],
+    videoCodecs: ['avc1'],
+    audioCodecs: ['mp4a'],
+  });
+  assert.equal(decisions.audio.tracks, 1);
+  assert.equal(decisions.audio.source, 'aac');
+  assert.equal(decisions.audio.action, 'copy');
+  assert.match(describeWebDecisions(decisions), /copy aac/);
+
+  // A rendition the browser cannot decode (AC-3, no ac-3 support) transcodes
+  // to AAC instead of being copied into an undecodable SourceBuffer.
+  const ac3 = decideWebProfile({
+    probe: silentProbe,
+    audioRenditions: [{ codecs: 'ac-3', channels: '5.1', language: 'nl' }],
+    videoCodecs: ['avc1'],
+    audioCodecs: ['mp4a'],
+  });
+  assert.equal(ac3.decisions.audio.source, 'ac3');
+  assert.equal(ac3.decisions.audio.action, 'transcode');
+  assert.equal(ac3.profile.audioCodec, 'aac');
+
+  // No renditions and a genuinely silent probe: still "no audio".
+  const silent = decideWebProfile({ probe: silentProbe, videoCodecs: ['avc1'] });
+  assert.equal(silent.decisions.audio.action, 'none');
+});

@@ -164,6 +164,9 @@ function publicItem(entry, baseUrl) {
     // choice; before the mode was editable the profile was the only record, so
     // fall back to it for items that predate this field.
     subtitleMode: entry.subtitleMode || stream.profile?.subtitles || 'none',
+    // The audio label ("AC-3 5.1 (NL)") for the web player's cards/meta —
+    // probe first, the master's rendition metadata as fallback.
+    audio: store.audioLabelFor(stream) || null,
     probe: stream.upstream?.probe || null,
     upstream: { url: stream.upstream?.url || '', kind: stream.upstream?.kind || null, via: stream.upstream?.via || null },
     urls: store.urlsFor(stream, baseUrl),
@@ -440,7 +443,10 @@ router.post('/check', wrap(async (req, res) => {
     if (autoRepair) {
       const entriesById = new Map(chosen.map((entry) => [String(entry.stream.id), entry]));
       const repairIndexes = results.map((result, index) => ({ result, index }))
-        .filter(({ result }) => BROKEN_STATES.includes(result.state) || result.state === 'skipped');
+        // audioMissing = plays, but silent (pre-fix separate-audio HLS): the
+        // manual check earns one audio-only re-resolve (see recovery.js);
+        // session starts and scheduled maintenance never do this.
+        .filter(({ result }) => BROKEN_STATES.includes(result.state) || result.state === 'skipped' || result.audioMissing === true);
       let nextRepair = 0;
       await Promise.all(Array.from({ length: Math.min(concurrency, repairIndexes.length) }, async () => {
         while (true) {
@@ -451,6 +457,7 @@ router.post('/check', wrap(async (req, res) => {
           const outcome = await ensureStreamReady(entry.stream, {
             reason: 'manual-playlist-check',
             autoRepair: true,
+            audioRepair: true,
             initialCheck: task.result,
             signal: request.signal,
           });

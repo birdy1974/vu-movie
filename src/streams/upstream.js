@@ -61,7 +61,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { log, errorText, truncate } from '../core/log.js';
 import { getConfig } from '../core/config.js';
-import { headerObject, sniffMediaType, streamKind } from '../core/media.js';
+import { headerObject, sniffMediaType, streamKind, filterHlsMasterToVariant } from '../core/media.js';
 
 /* ------------------------------------------------------------------ tunables */
 
@@ -713,7 +713,7 @@ function ensureIdleSweeper() {
  * Create a proxy session for one upstream. Lazy by design: nothing is fetched
  * until ffmpeg asks, so starting a session costs no CDN request.
  */
-export async function createUpstreamProxy({ streamId, url, headers = {}, kind = 'file', baseOverride = null }) {
+export async function createUpstreamProxy({ streamId, url, headers = {}, kind = 'file', baseOverride = null, variantUrl = null }) {
   const t = tune();
   const secret = crypto.randomBytes(12).toString('hex');
   const session = {
@@ -723,6 +723,10 @@ export async function createUpstreamProxy({ streamId, url, headers = {}, kind = 
     upstreamUrl: url,
     headers: headerObject(headers),
     kind,                                  // 'file' | 'dash'
+    // The chosen HLS rendition when the upstream is its master: the root
+    // playlist is filtered to this variant (plus its audio groups) before
+    // rewriting, so ffmpeg gets the picked quality *with* its sound.
+    variantUrl: kind === 'hls' ? variantUrl || null : null,
     base: baseOverride || localBase(),     // tests point this at their own server
     tune: t,
     abort: new AbortController(),
@@ -837,11 +841,17 @@ export function shouldProxyUpstream(upstream, cfg = getConfig()) {
 export async function maybeCreateUpstreamProxy({ streamId, upstream }) {
   if (!shouldProxyUpstream(upstream)) return null;
   try {
+    const kind = upstream.kind || streamKind(upstream.url);
     return await createUpstreamProxy({
       streamId,
       url: upstream.url,
       headers: upstream.headers,
-      kind: upstream.kind || streamKind(upstream.url),
+      kind,
+      // Only a master can be filtered to a chosen rendition; a stored
+      // variant URL is already the rendition (filtering is a no-op there).
+      variantUrl: kind === 'hls' && upstream.variantUrl && upstream.variantUrl !== upstream.url
+        ? upstream.variantUrl
+        : null,
     });
   } catch (err) {
     log.warn('upstream', `could not create the upstream proxy — falling back to a direct fetch`, {
@@ -1358,8 +1368,21 @@ async function loadHlsPlaylist(session, url, { root = false, prefetch = null } =
   const cap = root ? MAX_MANIFEST_BYTES : MAX_SEGMENT_BYTES;
   const fetched = prefetch || await fetchHlsObject(session, url, undefined, { maxBytes: cap });
   const { buf, finalUrl } = fetched;
-  const original = buf.toString('utf8');
+  let original = buf.toString('utf8');
   if (!/^\s*#EXTM3U/.test(original)) throw new ChunkedFetchError('the response is not an HLS playlist (missing #EXTM3U)');
+  // The operator picked one rendition of this master: hand ffmpeg a master
+  // holding only that variant — with its `#EXT-X-MEDIA` audio renditions
+  // intact, which is the whole point of keeping the master as the upstream.
+  // No match (not a master, variant gone) leaves the playlist untouched.
+  if (root && session.variantUrl) {
+    const filtered = filterHlsMasterToVariant(original, finalUrl || url, session.variantUrl);
+    if (filtered) {
+      log.info('upstream', 'HLS master filtered to the chosen rendition (its audio renditions stay)', {
+        session: session.id, variant: truncate(session.variantUrl, 110),
+      });
+      original = filtered;
+    }
+  }
   const body = rewriteHlsPlaylist(original, {
     playlistUrl: finalUrl || url,
     localPrefix: `${session.base}/up/${session.secret}`,

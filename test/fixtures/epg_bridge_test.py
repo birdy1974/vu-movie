@@ -173,4 +173,35 @@ class BridgeTests(unittest.TestCase):
         self.assertIsNone(bridge.epg_identity('1:64:0:0:0:0:0:0:0:0::The Wire'))
         self.assertIsNone(bridge.epg_identity('1:7:1:0:0:0:0:0:0:0:FROM BOUQUET "x.tv" ORDER BY bouquet'))
 
+    def test_service_without_epg_item_still_imports(self):
+        # The push may leave a service out of the EPG (e.g. its identity
+        # collides with another bouquet). That service simply shows no EPG;
+        # it must not look like "the bouquet changed" and block every import.
+        movie = '5002:0:1:0001:0000:0000:0:0:0:0:http%3a//nas/movie:Movie'
+        extra = '5002:0:1:0002:0000:0000:0:0:0:0:http%3a//nas/other:Other'
+        with open(os.path.join(self.tmp.name, 'userbouquet.vu-movie.tv'), 'w') as f:
+            f.write('#SERVICE ' + movie + '\n#SERVICE ' + extra + '\n')
+        with open(bridge.DATA, 'w') as f:
+            json.dump({'version': 1, 'requestId': 'partial', 'bouquetFile': 'userbouquet.vu-movie.tv',
+                       'items': [{'id': 'm', 'ref': movie, 'title': 'Movie', 'plot': 'p'}]}, f)
+        with open(bridge.REQUEST, 'w') as f: json.dump({'id': 'partial'}, f)
+        self.worker.tick()
+        self.assertEqual(self.status()['state'], 'importing', self.status())
+        self.assertTrue(self.importer.running)
+
+    def test_reserialised_ref_still_validates(self):
+        # Enigma2 re-serialises refs when it rewrites a bouquet file (hex
+        # casing differs). The same identity + URL must still validate.
+        item_ref = '5002:0:1:00AB:00CD:00EF:0:0:0:0:http%3a//nas/movie:Movie'
+        file_ref = '5002:0:1:00ab:00cd:00ef:0:0:0:0:http%3a//nas/movie:Movie'
+        with open(os.path.join(self.tmp.name, 'userbouquet.vu-movie.tv'), 'w') as f:
+            f.write('#SERVICE ' + file_ref + '\n')
+        with open(bridge.DATA, 'w') as f:
+            json.dump({'version': 1, 'requestId': 'recased', 'bouquetFile': 'userbouquet.vu-movie.tv',
+                       'items': [{'id': 'm', 'ref': item_ref, 'title': 'Movie', 'plot': 'p'}]}, f)
+        with open(bridge.REQUEST, 'w') as f: json.dump({'id': 'recased'}, f)
+        self.worker.tick()
+        self.assertEqual(self.status()['state'], 'importing', self.status())
+        self.assertTrue(self.importer.running)
+
 if __name__ == '__main__': unittest.main()

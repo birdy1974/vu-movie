@@ -88,7 +88,7 @@ test('ensureStreamPlot stores the plot and ids on the record, updates the held o
   assert.equal((await plots.ensureStreamPlot(missing, { cache, lookup: async () => { throw new Error('boom'); } })).state, 'missing', 'the cached miss is not retried');
 });
 
-test('the backfill fills every stream that lacks a plot, one lookup at a time and without a push deadline', async () => {
+test('the backfill fills every stream that lacks a plot, a few lookups at a time and without a push deadline', async () => {
   const cache = memoryCache();
   const streams = [];
   for (let n = 0; n < 30; n += 1) streams.push(await store.createStream({ title: `Backfill ${n}`, year: 2000 + n, candidate: candidate(`bf${n}`) }));
@@ -105,7 +105,7 @@ test('the backfill fills every stream that lacks a plot, one lookup at a time an
   const summary = await first;
   assert.equal(summary.stored, 30);
   assert.equal(summary.missing, 0);
-  assert.equal(peak, 1);
+  assert.ok(peak <= 4, `lookups run a few at a time, not all at once (peak ${peak})`);
   for (const stream of streams) assert.equal((await store.getStream(stream.id)).payload.meta.plot, `Plot ${stream.title}`);
   assert.equal(plots.backfillStatus().running, false);
   assert.equal(plots.backfillStatus().lastSummary.stored, 30);
@@ -185,4 +185,35 @@ test('adding a title through the API stores the plot the details view showed, wi
   }
   assert.equal(saved.payload.meta.plot, 'Overview from the details view');
   assert.ok(providerCalls.length > callsAfterDetails);
+});
+
+test('the backfill pages past the newest 200 streams, oldest first', async () => {
+  // The old walk read only listStreams(200) — the 200 NEWEST streams — so
+  // everything older never got a stored plot, and an interrupted run
+  // resumed at the newest, starving the oldest titles forever (the box
+  // then showed "No plot available" for exactly those). 250 rows prove
+  // the cap is gone, and the lookup order proves oldest-first.
+  const cache = memoryCache();
+  const rows = new Map();
+  for (let n = 0; n < 250; n += 1) {
+    const row = { id: `pg${n}`, title: `Paged ${n}`, year: 2000, kind: 'movie', created_at: new Date(Date.UTC(2024, 0, 1, 0, 0, n)).toISOString(), payload: { meta: {} } };
+    rows.set(row.id, row);
+  }
+  const fakeDb = {
+    listStreams: async (limit, offset) => [...rows.values()]
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+      .slice(offset, offset + limit),
+    getStream: async (id) => rows.get(id) || null,
+    saveStream: async (row) => { rows.set(row.id, row); return row; },
+  };
+  const lookedUp = [];
+  const lookup = async (query) => { lookedUp.push(query.title); return { plot: `Plot for ${query.title}` }; };
+  const summary = await plots.backfillStoredPlots({ reason: 'test', db: fakeDb, cache, lookup });
+  assert.equal(summary.checked, 250);
+  assert.equal(summary.stored, 250);
+  assert.equal(summary.missing, 0);
+  assert.equal(lookedUp.length, 250);
+  assert.deepEqual(new Set(lookedUp.slice(0, 4)), new Set(['Paged 0', 'Paged 1', 'Paged 2', 'Paged 3']),
+    'the four oldest titles are looked up first, not the newest');
+  for (const row of rows.values()) assert.equal(row.payload.meta.plot, `Plot for ${row.title}`);
 });

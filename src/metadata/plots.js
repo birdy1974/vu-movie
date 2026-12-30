@@ -248,8 +248,16 @@ const backfillState = { lastStartedAt: null, lastFinishedAt: null, lastSummary: 
 
 /**
  * Fill the stored plot of every saved (non-preview) stream that lacks one,
- * one lookup at a time and without a push deadline. Concurrent calls join
- * the run in progress. Returns `{ checked, stored, missing, errors }`.
+ * a few lookups at a time and without a push deadline. Concurrent calls
+ * join the run in progress. Returns `{ checked, stored, missing, errors }`.
+ *
+ * The walk pages through ALL streams oldest-first. It used to read only
+ * the 200 newest (listStreams is newest-first) one at a time: everything
+ * older than the 200 newest never got a plot at all, and a run cut short
+ * by a restart resumed at the newest again — so the oldest third of a
+ * long playlist stayed at "No plot available" forever while the newest
+ * titles were re-checked every start. Oldest-first means an interrupted
+ * run resumes exactly where the starvation was worst.
  */
 export function backfillStoredPlots({ reason = 'manual', streams = null, lookup = lookupPlot, cache = repo, db = repo, timeoutMs = 15000 } = {}) {
   if (backfillRun) return backfillRun;
@@ -258,15 +266,29 @@ export function backfillStoredPlots({ reason = 'manual', streams = null, lookup 
     backfillState.lastStartedAt = new Date().toISOString();
     try {
       if (!providersConfigured() && lookup === lookupPlot) return summary;
-      const rows = streams || (await db.listStreams(200)).filter((row) => row?.payload?.meta?.ephemeral !== true);
-      for (const row of rows) {
-        if (hasStoredPlot(row)) continue;
-        summary.checked += 1;
-        const result = await ensureStreamPlot(row, { timeoutMs, lookup, cache, db });
-        if (result.state === 'stored') summary.stored += 1;
-        else if (result.state === 'error') summary.errors += 1;
-        else summary.missing += 1;
+      let rows = streams;
+      if (!rows) {
+        rows = [];
+        for (let offset = 0; ; offset += 500) {
+          const page = await db.listStreams(500, offset);
+          rows.push(...page);
+          if (!Array.isArray(page) || page.length < 500) break;
+        }
+        rows.reverse(); // listStreams is newest-first; backfill oldest first
+        rows = rows.filter((row) => row?.payload?.meta?.ephemeral !== true);
       }
+      const pending = rows.filter((row) => row && !hasStoredPlot(row));
+      let next = 0;
+      await Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
+        while (next < pending.length) {
+          const row = pending[next++];
+          summary.checked += 1;
+          const result = await ensureStreamPlot(row, { timeoutMs, lookup, cache, db });
+          if (result.state === 'stored') summary.stored += 1;
+          else if (result.state === 'error') summary.errors += 1;
+          else summary.missing += 1;
+        }
+      }));
       if (summary.checked) log.info('metadata', 'stored plot backfill finished', summary);
       return summary;
     } finally {

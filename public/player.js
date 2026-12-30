@@ -90,6 +90,9 @@
       resolution: fmtResolution(item) || null,
       videoCodec: probe.video?.codec || null,
       audioCodec: (Array.isArray(probe.audio) ? probe.audio[0]?.codec : probe.audio?.codec) || null,
+      // The server's audio label ("AC-3 5.1 (NL)"); normalizeAdmin's items
+      // come from /api/playlist, which carries it as `audio`.
+      audio: item.audio || null,
       durationSec: Number(probe.durationSec) || Number(item.durationSec) || null,
       subtitle: { attached: Boolean(item.subtitle?.attached), language: item.subtitle?.language || '' },
       readiness: item.readiness || null,
@@ -171,7 +174,7 @@
     const ep = item.season || item.episode
       ? `S${String(item.season || 0).padStart(2, '0')}E${String(item.episode || 0).padStart(2, '0')}`
       : '';
-    const meta = [item.year || '', fmtDuration(item.durationSec), item.videoCodec || '']
+    const meta = [item.year || '', fmtDuration(item.durationSec), item.videoCodec || '', item.audio || '']
       .filter(Boolean).join(' · ');
     const playing = item.streamId === state.currentId;
     return `<button type="button" class="item${playing ? ' playing' : ''}" data-play="${esc(item.streamId)}"
@@ -211,6 +214,7 @@
     const pieces = item ? [
       fmtResolution(item),
       item.videoCodec || '',
+      item.audio || '',
       fmtDuration(item.durationSec),
       item.season || item.episode ? `S${String(item.season || 0).padStart(2, '0')}E${String(item.episode || 0).padStart(2, '0')}` : '',
       item.sourceId || '',

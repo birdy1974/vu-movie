@@ -994,6 +994,11 @@ export async function ensureSession(stream, opts = {}) {
   if (web) {
     const decision = decideWebProfile({
       probe: stream.upstream?.probe || null,
+      // A probe taken from the video variant of a separate-audio HLS master
+      // reports no sound; the master's renditions are the movie's audio, and
+      // the preview must be decided on them (transcode what the browser
+      // cannot copy) instead of silently dropping the track.
+      audioRenditions: store.audioTracksFor(stream),
       videoCodecs: web.videoCodecs || [],
       audioCodecs: web.audioCodecs || [],
       reported: web.reported !== false,
@@ -1052,6 +1057,15 @@ export async function ensureSession(stream, opts = {}) {
   // The session owns its proxy: a paused, frozen session makes no fetches for
   // minutes, and the proxy's idle sweep must not close it under the session.
   if (upProxy) pinUpstreamProxy(upProxy, true);
+  else if (stream.upstream?.variantUrl && stream.upstream?.masterUrl
+    && stream.upstream.variantUrl !== stream.upstream.url) {
+    // No proxy: ffmpeg opens the master itself and picks its own variant
+    // (with the separate audio renditions). The picked quality may differ
+    // from the stored rendition, but the sound is never the casualty.
+    log.info('relay', 'separate-audio HLS master without the upstream proxy — ffmpeg picks the variant (audio renditions included)', {
+      stream: stream.id, title: stream.title,
+    });
+  }
 
   const args = buildFfmpegArgs({
     source: {
