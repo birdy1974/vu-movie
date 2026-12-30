@@ -52,7 +52,10 @@ export function externalEpgCollisions(items, bouquet, receiver) {
   const names = receiver.list();
   for (const name of names) {
     if (!/^userbouquet\.[A-Za-z0-9._-]+\.(?:tv|radio)$/.test(name) || ours.has(name)) continue;
-    const text = receiver.read(name, names);
+    // Best-effort: one unreadable foreign bouquet (odd name, FTP hiccup)
+    // must not abort the whole EPG push before anything is written.
+    let text;
+    try { text = receiver.read(name, names); } catch { continue; }
     for (const line of String(text || '').split(/\r?\n/)) {
       if (!line.startsWith('#SERVICE ')) continue;
       const key = epgIdentity(line);
@@ -154,7 +157,7 @@ function ftpFor(cfg, rootDir) {
 }
 
 /**
- * Called only after a successful, reloaded playlist bouquet push.
+ * Called only after a successful playlist bouquet push.
  *
  * `bouquet` may be one bouquet or the list the push wrote (the movie
  * bouquet + the series bouquet); one EPG import covers all of their

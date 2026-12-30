@@ -125,3 +125,37 @@ test('a plot found during the push is published in the same push', async (t) => 
   assert.equal(published.items.length, 1);
   assert.equal(published.items[0].plot, 'An enriched plot.', 'and the EPG published in the same push carries it too');
 });
+
+test('EPG is still published when the service-list reload fails', async () => {
+  // Regression: the EPG attempt used to be skipped whenever the movie
+  // bouquet's servicelistreload failed while series were also pushed —
+  // boxes with different reload endpoints got bouquets but never any EPG.
+  // The receiver helper validates the bouquet files on disk, so the reload
+  // must not gate the EPG.
+  const { publishPlaylist } = await import('../src/playlist/publish.js');
+  const { buildBouquet } = await import('../src/enigma2/index.js');
+  const playlist = await import('../src/playlist/index.js');
+  const movie = await store.createStream({ title: 'Reload Film', description: 'A plot', candidate: { url: 'http://cdn.test/reload.mp4', kind: 'file' } });
+  const episode = await store.createStream({ title: 'Reload Show S01E01', kind: 'series', season: 1, episode: 1, candidate: { url: 'http://cdn.test/reload-s01e01.mp4', kind: 'file' } });
+  await playlist.saveItems([{ streamId: movie.id, enabled: true }, { streamId: episode.id, enabled: true }]);
+
+  const files = new Map();
+  const transportForEpg = (_cfg, dir) => ({
+    list: () => new Set(files.get(dir)?.keys() || []),
+    read: (name) => files.get(dir)?.get(name) ?? null,
+    writeAtomic: (name, content) => { if (!files.has(dir)) files.set(dir, new Map()); files.get(dir).set(name, content); },
+  });
+  const names = [];
+  const outcome = await publishPlaylist('http://nas:8080', { reason: 'test' }, {
+    pushBouquet: async (entries, { name }) => {
+      names.push(name);
+      return { ok: true, reloadOk: false, bouquet: buildBouquet({ name, entries }) };
+    },
+    transportForEpg,
+  });
+  assert.equal(names.length, 2, 'both bouquets were pushed');
+  assert.equal(outcome.result.ok, true);
+  assert.equal(outcome.epg.state, 'queued', 'EPG attempted despite the failed reload');
+  const published = JSON.parse(files.get('/etc/epgimport').get('vumovie.json'));
+  assert.equal(published.items.length, 2, 'movie and episode both in the EPG data');
+});
