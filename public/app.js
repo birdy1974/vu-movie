@@ -392,14 +392,26 @@ function sourceDirectoryMarkup(source) {
 function renderSourceHealth() {
   const host = $('#dash-sources');
   if (host) {
-    host.innerHTML = state.sources.map((source) => `
+    host.innerHTML = state.sources.map((source) => {
+      const health = source.health;
+      const badge = !source.enabled
+        ? tag('disabled', 'warn')
+        : health?.autoDisabled
+          ? tag(`auto-disabled${health.message ? ` — ${health.message}` : ''}`, 'err')
+          : health?.ok === true ? tag(health.message || 'ok', 'ok')
+            : health?.checks ? tag(health.message || 'failing', 'err')
+              : tag('unused');
+      return `
       <div class="srcrow">
         <div class="srcrow-info"><b>${escapeHtml(source.name)}</b> <span class="mut" style="font-size:11px">${escapeHtml(source.kind || '')}</span></div>
         <div class="srcrow-actions">
-          <span>${source.health?.ok === true ? tag(source.health.message || 'ok', 'ok') : source.health?.checks ? tag(source.health.message || 'failing', 'err') : tag('unused')}</span>
+          <span>${badge}</span>
+          <button class="btn sm ghost" data-source-check="${escapeHtml(source.id)}" title="Search this source now — a result re-enables it, none disables it">check</button>
+          <button class="btn sm ghost" data-source-toggle="${escapeHtml(source.id)}" title="${source.enabled ? 'Exclude from Search (saved)' : 'Include in Search again (saved)'}">${source.enabled ? 'disable' : 'enable'}</button>
           <div class="source-health-links">${sourceLinkButtons(source, 'source-health-link')}</div>
         </div>
-      </div>`).join('') || '<div class="meta">no sources</div>';
+      </div>`;
+    }).join('') || '<div class="meta">no sources</div>';
   }
   if (host) host.dataset.loaded = '1';
   const chips = $('#source-chips');
@@ -483,10 +495,14 @@ function renderSourceChips() {
   host.innerHTML = state.sources.map((source) => {
     const domains = sourceHomeEntries(source).map((entry) => entry.label).join(', ');
     const details = [source.notes, domains ? `Domains: ${domains}` : ''].filter(Boolean).join(' — ');
+    const stateNote = !source.enabled
+      ? ' — disabled'
+      : source.health?.autoDisabled ? ' — disabled by source check (no results)'
+        : source.health?.ok === false ? ' — failing' : '';
     return `<span class="source-chip-option">
-      <span class="chip ${state.selectedSources.includes(source.id) ? 'on' : ''}" data-id="${escapeHtml(source.id)}" role="button" tabindex="0"
-        title="${escapeHtml(details || source.name)}${source.health?.ok === false ? ' — failing' : ''}">
-        ${escapeHtml(source.name)}${source.mirrors?.length ? ` <small class="chip-count">+${source.mirrors.length}</small>` : ''}${source.health?.ok === false ? ' ⚠' : ''}</span>
+      <span class="chip ${state.selectedSources.includes(source.id) ? 'on' : ''}${source.enabled ? '' : ' off'}" data-id="${escapeHtml(source.id)}" role="button" tabindex="0"
+        title="${escapeHtml(details || source.name)}${stateNote}">
+        ${escapeHtml(source.name)}${source.mirrors?.length ? ` <small class="chip-count">+${source.mirrors.length}</small>` : ''}${source.enabled === false || source.health?.ok === false ? ' ⚠' : ''}</span>
       ${sourceHomeOpenLink(source)}
     </span>`;
   }).join('') || '<span class="meta">no sources configured</span>';
@@ -3281,6 +3297,24 @@ function wireFind() {
         .catch(() => {});
     }
   });
+  $('#dash-sources')?.addEventListener('click', (event) => {
+    const toggle = event.target.closest('[data-source-toggle]');
+    if (toggle) {
+      const source = state.sources.find((s) => s.id === toggle.dataset.sourceToggle);
+      if (source) {
+        api('/api/sources/enabled', { method: 'POST', body: { sources: [{ id: source.id, enabled: !source.enabled }] } })
+          .then(() => loadSources())
+          .catch(() => {});
+      }
+      return;
+    }
+    const check = event.target.closest('[data-source-check]');
+    if (check) {
+      api('/api/sources/check-now', { method: 'POST', body: { sourceId: check.dataset.sourceCheck } })
+        .then(() => loadSources())
+        .catch(() => {});
+    }
+  });
   clearSelection();
 }
 
@@ -4161,7 +4195,7 @@ const SETTINGS_SECTIONS = [
     key: 'scraper', title: 'Scraper',
     fields: [
       ['browserConcurrency', 'number'], ['browserIdleSeconds', 'number'], ['resolveTimeoutMs', 'number'],
-      ['probeCandidates', 'bool'], ['maxCandidates', 'number'], ['flaresolverrUrl', 'text'],
+      ['probeCandidates', 'bool'], ['maxCandidates', 'number'], ['sourceCheckIntervalMinutes', 'number'], ['flaresolverrUrl', 'text'],
       ['externalExtractorUrl', 'text'], ['sessionDir', 'text'], ['userAgent', 'text'],
     ],
   },
@@ -4270,6 +4304,7 @@ const SETTINGS_LABELS = {
   'enigma2.autoPushDelaySec': ['Auto push delay (s)', 'How long a burst of edits is collected before the one push that follows — re-ordering five items or ticking three boxes is one upload. 0 = push right away; 5 by default.'],
 
   'scraper.browserConcurrency': ['Browser concurrency', 'How many headless pages may resolve at the same time.'],
+  'scraper.sourceCheckIntervalMinutes': ['Source check interval (min)', 'Every N minutes the server searches each enabled source once with a test query. A source that returns no results is disabled in Search until a later check finds results again; a source that errors during a normal search sits out the next one. 0 turns the periodic check off.'],
   'scraper.browserIdleSeconds': ['Browser idle (s)', 'Close the headless browser after this many idle seconds.'],
   'scraper.resolveTimeoutMs': ['Resolve timeout (ms)', 'Give up on one candidate after this long.'],
   'scraper.probeCandidates': ['Probe candidates', 'Run ffprobe on every candidate so dead mirrors are filtered out.'],
@@ -5024,7 +5059,7 @@ function renderMobSourceChips() {
     const domains = sourceHomeEntries(s).map((entry) => entry.label).join(', ');
     const details = [s.notes, domains ? `Domains: ${domains}` : ''].filter(Boolean).join(' — ');
     return `<span class="source-chip-option">
-      <span class="chip ${selected.includes(s.id) ? 'on' : ''}" data-id="${escapeHtml(s.id)}" role="button" tabindex="0" title="${escapeHtml(details || s.name)}">${escapeHtml(s.name)}${s.mirrors?.length ? ` <small class="chip-count">+${s.mirrors.length}</small>` : ''}</span>
+      <span class="chip ${selected.includes(s.id) ? 'on' : ''}${s.enabled ? '' : ' off'}" data-id="${escapeHtml(s.id)}" role="button" tabindex="0" title="${escapeHtml(details || s.name)}${s.enabled ? '' : ' — disabled'}${s.health?.autoDisabled ? ' — disabled by source check (no results)' : ''}">${escapeHtml(s.name)}${s.mirrors?.length ? ` <small class="chip-count">+${s.mirrors.length}</small>` : ''}${s.enabled === false || s.health?.ok === false ? ' ⚠' : ''}</span>
       ${sourceHomeOpenLink(s)}
     </span>`;
   }).join('');

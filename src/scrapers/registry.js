@@ -187,6 +187,12 @@ function noteHealth(id, ok, message) {
     lastCheck: new Date().toISOString(),
     lastFailureAt: ok ? prev.lastFailureAt : now,
     lastSuccessAt: ok ? now : prev.lastSuccessAt || null,
+    // A search that just worked proves the source is back: any exclusion
+    // the automatic source check (source-scheduler.js) or the
+    // error-skip below imposed ends here.
+    autoDisabled: ok ? false : Boolean(prev.autoDisabled),
+    autoDisabledAt: ok ? 0 : (prev.autoDisabledAt || 0),
+    skipNextSearch: ok ? false : Boolean(prev.skipNextSearch),
   });
 }
 /** Returns true when a source is currently in its circuit-breaker cooldown. */
@@ -196,8 +202,41 @@ export function isSourceCoolingDown(id) {
 }
 export function healthOf(id) {
   const h = health.get(id);
-  if (!h) return { id, ok: null, checks: 0, failures: 0, message: 'not used yet', coolingDown: false };
+  if (!h) return { id, ok: null, checks: 0, failures: 0, message: 'not used yet', coolingDown: false, autoDisabled: false, skipNextSearch: false };
   return { ...h, coolingDown: Boolean(h.cooldownUntil && Date.now() < h.cooldownUntil) };
+}
+
+/** Patch a health entry without counting a new check (exclusion bookkeeping). */
+function patchHealth(id, fields) {
+  const prev = health.get(id) || { id, ok: null, checks: 0, failures: 0, cooldownUntil: 0, lastFailureAt: 0, autoDisabled: false, skipNextSearch: false };
+  health.set(id, { ...prev, ...fields });
+}
+
+/**
+ * A source is excluded from a search when the periodic source check found it
+ * gives no results (`autoDisabled`, until a probe succeeds again) or when it
+ * errored on the previous search (`skipNextSearch`, one search only).
+ */
+export function isSourceExcluded(id) {
+  const h = health.get(id);
+  return Boolean(h?.autoDisabled || h?.skipNextSearch);
+}
+
+/** Exclude (or readmit) a source until its next successful probe/search. */
+export function setSourceAutoDisabled(id, on = true) {
+  patchHealth(id, on
+    ? { autoDisabled: true, autoDisabledAt: Date.now() }
+    : { autoDisabled: false, autoDisabledAt: 0 });
+}
+
+/**
+ * Record a search error: counts as a health failure and excludes the source
+ * from the next search. Used by the search paths and by the source-check
+ * scheduler when a probe times out before `searchSource` can note it.
+ */
+export function noteSourceError(id, message) {
+  noteHealth(id, false, message);
+  patchHealth(id, { skipNextSearch: true });
 }
 /** Manually reset a source's circuit breaker (called from the UI / /api/health reset). */
 export function resetSourceHealth(id = null) {
@@ -288,6 +327,9 @@ export async function searchSource(source, query, { signal = null, detailed = fa
       // with recommendations gets the padding removed (see search-relevance.js).
       const related = trimUnrelatedResults(rows, query);
       noteHealth(source.id, rows.length > 0, rows.length ? `${rows.length} results` : 'no results');
+      // A clean-but-empty answer is no error: it spends any one-search skip
+      // without earning a new one (errors throw and land in the catch).
+      if (!rows.length) patchHealth(source.id, { skipNextSearch: false });
       log.info('scraper', `${source.id}: api search → ${related.length} results`, {
         ms: Date.now() - started, ...(related.length !== rows.length ? { unrelated: rows.length - related.length } : {}),
       });
@@ -320,6 +362,11 @@ export async function searchSource(source, query, { signal = null, detailed = fa
       };
     });
     noteHealth(source.id, rows.length > 0, res.error || (rows.length ? `${rows.length} results` : 'search page returned no links'));
+    // An errored search excludes the source from the next one; a clean empty
+    // page spends any pending skip instead. (Results *with* a warning error
+    // still count as the search having worked.)
+    if (res.error && !rows.length) patchHealth(source.id, { skipNextSearch: true });
+    else if (!rows.length) patchHealth(source.id, { skipNextSearch: false });
     log.info('scraper', `${source.id}: browser search → ${rows.length} results`, {
       ms: Date.now() - started,
       error: res.error,
@@ -332,8 +379,30 @@ export async function searchSource(source, query, { signal = null, detailed = fa
     if (signal?.aborted) throw err;
     const message = errorText(err);
     noteHealth(source.id, false, message);
+    // "Disable for the next search": a source that just errored sits out one.
+    patchHealth(source.id, { skipNextSearch: true });
     logError('scraper', `${source.id}: search failed`, err, { query });
     return finish([], message);
+  }
+}
+
+/**
+ * Probe MovieBox with one small search. Used by the periodic source check
+ * (source-scheduler.js), which has no recipe row for MovieBox to search.
+ * Health bookkeeping mirrors the MovieBox job in `searchAll`.
+ */
+export async function probeMovieBox(query, { signal = null } = {}) {
+  try {
+    const rows = await moviebox.search(query, { perPage: 5, signal });
+    noteHealth('moviebox', rows.length > 0, rows.length ? `${rows.length} results` : 'no results');
+    if (!rows.length) patchHealth('moviebox', { skipNextSearch: false });
+    return { results: rows.length, error: null };
+  } catch (err) {
+    if (err?.name === 'AbortError') throw err;
+    const message = errorText(err);
+    noteHealth('moviebox', false, message);
+    patchHealth('moviebox', { skipNextSearch: true });
+    return { results: 0, error: message };
   }
 }
 
@@ -528,6 +597,18 @@ export async function searchAll(query, {
     } catch (err) { log.warn('scraper', 'search progress listener failed', { error: errorText(err) }); }
   };
   const jobs = chosen.map((source) => async () => {
+    if (isSourceExcluded(source.id)) {
+      const h = healthOf(source.id);
+      const auto = Boolean(h.autoDisabled);
+      // The one-search skip is spent by sitting this search out; the
+      // source-check exclusion lasts until a probe succeeds again.
+      if (!auto && h.skipNextSearch) patchHealth(source.id, { skipNextSearch: false });
+      const why = auto ? 'the periodic source check found no results' : 'it errored on the previous search';
+      const skipped = { sourceId: source.id, sourceName: source.name, error: `${source.name} skipped: ${why} (${h.message || 'no details'})`, skipped: true, excluded: true };
+      providerErrors.push(skipped);
+      report(source.id, source.name, [], skipped);
+      return;
+    }
     if (isSourceCoolingDown(source.id)) {
       const h = healthOf(source.id);
       const msg = `${source.name} is in cooldown for another ${Math.max(0, Math.round((h.cooldownUntil - Date.now()) / 1000))}s after ${h.failures} consecutive failures (${h.message || 'unknown error'})`;
@@ -556,6 +637,16 @@ export async function searchAll(query, {
   // MovieBox searches alongside the sites instead of after them, so the
   // slowest browser scrape no longer delays its (usually first) answer.
   const movieboxJob = async () => {
+    if (isSourceExcluded('moviebox')) {
+      const h = healthOf('moviebox');
+      const auto = Boolean(h.autoDisabled);
+      if (!auto && h.skipNextSearch) patchHealth('moviebox', { skipNextSearch: false });
+      const why = auto ? 'the periodic source check found no results' : 'it errored on the previous search';
+      const skipped = { sourceId: 'moviebox', sourceName: 'MovieBox', error: `MovieBox skipped: ${why} (${h.message || 'no details'})`, skipped: true, excluded: true };
+      providerErrors.push(skipped);
+      report('moviebox', 'MovieBox', [], skipped);
+      return;
+    }
     if (isSourceCoolingDown('moviebox')) {
       const h = healthOf('moviebox');
       const waitSec = Math.max(0, Math.round((h.cooldownUntil - Date.now()) / 1000));
@@ -591,6 +682,7 @@ export async function searchAll(query, {
       if (signal?.aborted || err?.name === 'AbortError') throw err;
       const message = errorText(err);
       noteHealth('moviebox', false, message);
+      patchHealth('moviebox', { skipNextSearch: true });
       const failure = { sourceId: 'moviebox', sourceName: 'MovieBox', error: message };
       providerErrors.push(failure);
       logError('scraper', 'MovieBox search failed', err);

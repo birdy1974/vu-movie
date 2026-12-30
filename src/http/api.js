@@ -27,6 +27,7 @@ import {
 import { jobEvents, findJob, listAllJobs, jobStats, cancelJob } from '../core/jobs.js';
 import * as registry from '../scrapers/registry.js';
 import * as moviebox from '../scrapers/moviebox.js';
+import * as sourceCheck from '../scrapers/source-scheduler.js';
 import * as browser from '../scrapers/browser.js';
 import * as external from '../scrapers/external.js';
 import * as store from '../streams/store.js';
@@ -337,6 +338,7 @@ router.put('/config', wrap(async (req, res) => {
   if (patch.enigma2) enigma2.resetStatusCache();
   if (patch.playlist) { reconfigurePlaylistMaintenance(); autoremove.start(); }
   if (patch.watcharr) watcharr.reconfigure();
+  if (patch.scraper) sourceCheck.reconfigure();
   // Auto push just switched on, or something that changes the bouquet itself
   // (player, bouquet or playlist name): the receiver gets the current list.
   if (autopush.start()) {
@@ -590,6 +592,40 @@ router.post('/sources/reset-health', wrap(async (req, res) => {
     log.info('api', `source health reset: ${sourceId}`);
   }
   res.json({ ok: true, sources: registry.listSources(), moviebox: moviebox.status() });
+}));
+
+/** Run the periodic source check now (same probe the scheduler uses). */
+router.post('/sources/check-now', wrap(async (req, res) => {
+  const sourceId = (req.body?.sourceId || req.query.sourceId || '').trim();
+  const result = await sourceCheck.checkNow(sourceId ? { sourceId } : {});
+  log.info('api', 'source check run on demand', { ...result });
+  res.json({ ok: true, result, sources: registry.listSources(), sourceCheck: sourceCheck.status() });
+}));
+
+/** Manually enable/disable a source in Search (persisted in config). */
+router.post('/sources/enabled', wrap(async (req, res) => {
+  const { sources: patch } = req.body || {};
+  if (!Array.isArray(patch)) return res.status(400).json({ ok: false, error: 'sources must be an array of { id, enabled }' });
+  const byId = {};
+  for (const entry of patch) { if (entry && entry.id) byId[String(entry.id)] = Boolean(entry.enabled); }
+  const ids = Object.keys(byId);
+  if (!ids.length) return res.status(400).json({ ok: false, error: 'no source changes given' });
+  const current = getConfig();
+  const disabled = new Set(current.sources?.disabled || []);
+  const enabledSet = new Set(current.sources?.enabled || []);
+  for (const [id, on] of Object.entries(byId)) {
+    if (on) { disabled.delete(id); enabledSet.add(id); }
+    else { disabled.add(id); enabledSet.delete(id); }
+  }
+  saveConfig({ sources: { disabled: [...disabled], enabled: [...enabledSet] } });
+  registry.loadSources({ force: true });
+  // A manual enable is an operator override: readmit the source to Search
+  // right away instead of waiting for its next successful source check.
+  for (const [id, on] of Object.entries(byId)) {
+    if (on) registry.setSourceAutoDisabled(id, false);
+  }
+  log.info('api', `source enablement changed: ${ids.map((id) => `${id}=${byId[id] ? 'on' : 'off'}`).join(', ')}`);
+  res.json({ ok: true, sources: registry.listSources(), sourceCheck: sourceCheck.status() });
 }));
 
 /* ---------- find / resolve ---------- */

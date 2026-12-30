@@ -30,6 +30,7 @@ import * as autopush from './playlist/autopush.js';
 import * as autoremove from './playlist/autoremove.js';
 import * as seriesSchedule from './playlist/series-scheduler.js';
 import * as watcharr from './integrations/watcharr.js';
+import * as sourceCheck from './scrapers/source-scheduler.js';
 
 process.env.APP_VERSION = process.env.APP_VERSION || '1.0.0';
 
@@ -125,6 +126,7 @@ async function main() {
   if (autoremove.start()) log.info('playlist', 'watched items leave the playlist by themselves', { watchedPercent: autoremove.settings().watchedPercent, delaySec: autoremove.settings().delaySec });
   if (seriesSchedule.start()) log.info('playlist', 'series schedule enabled — new seasons/episodes of the series in the playlist are added automatically', { intervalMinutes: seriesSchedule.settings().intervalMinutes });
   if (watcharr.start()) log.info('watcharr', 'two-way sync enabled', { url: watcharr.settings().url, everyMinutes: watcharr.settings().syncIntervalMinutes });
+  if (sourceCheck.start()) log.info('scraper', 'source checks enabled — dead sources leave Search and come back when they answer again', { everyMinutes: sourceCheck.settings().intervalMinutes, probeQuery: sourceCheck.settings().probeQuery });
 
   // ---- graceful shutdown ----
   // Every child this process spawned must be dead before we exit. The old
