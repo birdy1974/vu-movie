@@ -604,16 +604,16 @@ page instead of from guesswork.
 
   ```
   vu-series (TV)
-  ├─ Trinity S01            → userbouquet.vu-series.trinity-s01.tv
+  ├─ Trinity S01            → subbouquet.vu-series.trinity-s01.tv
   │   ├─ Trinity S01E01
   │   └─ Trinity S01E02
-  └─ Trinity S02            → userbouquet.vu-series.trinity-s02.tv
+  └─ Trinity S02            → subbouquet.vu-series.trinity-s02.tv
   ```
 
   Episodes are written **oldest first** — S01E01 on top, seasons in season
   order.
 
-  Every show + season gets its own file `userbouquet.<series-name>.<show>-sNN.tv`
+  Every show + season gets its own file `subbouquet.<series-name>.<show>-sNN.tv` (`subbouquet.`, not `userbouquet.`: Enigma2 promotes every `userbouquet.*` file missing from `bouquets.tv` to the top-level bouquet list on reload, which put season folders at the root; `subbouquet.*` is its nesting convention and is left alone)
   (`#NAME Trinity S01`, episodes `Trinity S01E01` in episode order), and the
   main bouquet points at it with a `1:7:1:…:FROM BOUQUET "…" ORDER BY
   bouquet` entry at the place the show first appears in the playlist — a show

@@ -85,7 +85,10 @@ def validate_bouquets(data):
     # items are in the order main file, then season files.
     names = data.get('bouquetFiles') or [data.get('bouquetFile', '')]
     for name in names:
-        if not name.startswith('userbouquet.') or '/' in name or not name.endswith('.tv'):
+        # Season files are subbouquet.* (Enigma2's nesting convention: the
+        # loader never promotes them into bouquets.tv); main bouquets are
+        # userbouquet.*. Both are ours when the manifest lists them.
+        if not name.startswith(('userbouquet.', 'subbouquet.')) or '/' in name or not name.endswith('.tv'):
             raise RuntimeError('Invalid vu-movie bouquet name in EPG data.')
     own = dict((epg_identity(item['ref']), item['ref']) for item in data['items'])
     if None in own or len(own) != len(data['items']):
@@ -103,7 +106,7 @@ def validate_bouquets(data):
 
     actual_by_file = {}
     for filename in os.listdir(BOUQUET_DIR):
-        if not filename.startswith('userbouquet.') or not filename.endswith(('.tv', '.radio')):
+        if not filename.startswith(('userbouquet.', 'subbouquet.')) or not filename.endswith(('.tv', '.radio')):
             continue
         try:
             with io.open(os.path.join(BOUQUET_DIR, filename), 'r', encoding='utf-8', errors='replace') as handle:
