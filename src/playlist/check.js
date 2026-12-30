@@ -148,6 +148,14 @@ export async function checkStreams(targets = [], {
         probeMs: Number.isFinite(candidate.probeMs) ? candidate.probeMs : null,
         probe: trimProbe(candidate.probe),
         variants: Array.isArray(candidate.variants) ? candidate.variants.length : 0,
+        // Picture but no sound: a pre-fix separate-audio stream (its stored
+        // URL is the video variant, the master — and its audio rendition —
+        // was discarded) reports exactly like this. The opening has sound
+        // only if a re-resolve finds the master again, which the manual
+        // check with auto-repair attempts (see streams/recovery.js).
+        audioMissing: ok && !unverified
+          && Boolean(candidate.probe?.video)
+          && !(Array.isArray(candidate.probe?.audio) && candidate.probe.audio.length),
       };
     }
     // A prober that answered nothing for an item (a stub, or a bug) must not

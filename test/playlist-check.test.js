@@ -253,3 +253,20 @@ test('POST /api/playlist/check answers per item, without a network', async () =>
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('a working stream whose probe heard no audio is flagged audioMissing', async () => {
+  // The pre-fix separate-audio shape: the stored URL is the bare video
+  // variant, so the re-probe finds picture and no sound. Still "working"
+  // (it plays), but flagged so the manual check can attempt one audio-only
+  // re-resolve instead of reporting the item healthy-but-silent forever.
+  const silentProbe = { ...probe, audio: [] };
+  const prober = fakeProber({
+    'https://cdn.example/dune/master.m3u8': { ok: true, probe: silentProbe, probeMs: 300 },
+    'https://cdn.example/alien.mkv': { ok: true, probe, probeMs: 300 },
+  });
+  const { results } = await checkStreams(TARGETS, { prober, now, concurrency: 2 });
+  assert.equal(results[0].state, 'working');
+  assert.equal(results[0].audioMissing, true, 'video-only probe → audioMissing');
+  assert.equal(results[1].audioMissing, false, 'a probe with sound is not flagged');
+  assert.equal(results[2].audioMissing, undefined, 'non-probed states carry no flag');
+});

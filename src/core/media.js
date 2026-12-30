@@ -1594,33 +1594,211 @@ export async function probe(url, { headers = {}, timeoutMs = 20000 } = {}) {
   });
 }
 
-/** Parse an HLS master playlist into variant streams (pure, unit-tested). */
+/** HLS attribute list (`KEY="value",KEY=value`) → plain object. */
+function parseHlsAttrs(line) {
+  const attrs = {};
+  const colon = line.indexOf(':');
+  const body = colon >= 0 ? line.slice(colon + 1) : line;
+  for (const m of body.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) {
+    attrs[m[1]] = m[2].replace(/^"|"$/g, '');
+  }
+  return attrs;
+}
+
+function resolveHlsUri(uri, baseUrl) {
+  try { return new URL(uri, baseUrl).toString(); } catch { return uri; }
+}
+
+/**
+ * Parse an HLS master playlist into variant streams (pure, unit-tested).
+ *
+ * A master can carry the sound as **separate renditions** — `#EXT-X-MEDIA`
+ * lines for an audio group, referenced from a variant's `AUDIO=` attribute —
+ * instead of muxing audio into the video segments. Those renditions used to
+ * be dropped here entirely: the variant became "the stream", its media
+ * playlist carried picture only, and every downstream surface (the probe's
+ * audio list, the playlist/bouquet label, the web-preview decision and the
+ * relay's own input) honestly reported a silent title (field failure:
+ * Cinezo-family masters). Each variant now carries the renditions of its
+ * groups (`audios`, `subtitles`), and the audio group's plain metadata
+ * (name/language/channels/codecs) survives even when nobody probes the
+ * rendition itself.
+ */
 export function parseHlsMaster(text, baseUrl = '') {
   const lines = String(text || '').split(/\r?\n/);
+  const media = [];
   const variants = [];
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i].trim();
-    if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
-    const attrs = {};
-    for (const m of line.slice(line.indexOf(':') + 1).matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,]*)/g)) {
-      attrs[m[1]] = m[2].replace(/^"|"$/g, '');
+    if (line.startsWith('#EXT-X-MEDIA:')) {
+      const attrs = parseHlsAttrs(line);
+      if (!attrs.URI) continue;
+      media.push({
+        type: (attrs.TYPE || '').toUpperCase() || null,
+        groupId: attrs['GROUP-ID'] || null,
+        name: attrs.NAME || null,
+        language: attrs.LANGUAGE || null,
+        url: resolveHlsUri(attrs.URI, baseUrl),
+        default: /^(yes|true|1)$/i.test(attrs.DEFAULT || ''),
+        autoselect: /^(yes|true|1)$/i.test(attrs.AUTOSELECT || ''),
+        channels: attrs.CHANNELS || null,
+        codecs: attrs.CODECS || null,
+      });
+      continue;
     }
+    if (!line.startsWith('#EXT-X-STREAM-INF')) continue;
+    const attrs = parseHlsAttrs(line);
     const uri = (lines[i + 1] || '').trim();
     if (!uri || uri.startsWith('#')) continue;
-    let url = uri;
-    try { url = new URL(uri, baseUrl).toString(); } catch { /* keep relative */ }
     const [w, h] = String(attrs.RESOLUTION || '').split('x').map(Number);
     variants.push({
-      url,
+      url: resolveHlsUri(uri, baseUrl),
       bandwidth: Number(attrs.BANDWIDTH || attrs['AVERAGE-BANDWIDTH'] || 0),
       width: w || null,
       height: h || null,
       codecs: attrs.CODECS || null,
       name: attrs.NAME || null,
       frameRate: attrs['FRAME-RATE'] ? Number(attrs['FRAME-RATE']) : null,
+      audioGroup: attrs.AUDIO || null,
+      subtitleGroup: attrs.SUBTITLES || null,
+      videoGroup: attrs.VIDEO || null,
+      audios: [],
+      subtitles: [],
     });
   }
+  for (const variant of variants) {
+    // A variant with no AUDIO= attribute can still sit next to an audio
+    // group (some bridges omit the attribute): that group's renditions are
+    // the master's sound, so they belong to every variant that names no group.
+    variant.audios = media.filter((m) => m.type === 'AUDIO'
+      && (variant.audioGroup ? m.groupId === variant.audioGroup : !variant.audioGroup));
+    variant.subtitles = media.filter((m) => m.type === 'SUBTITLES'
+      && (variant.subtitleGroup ? m.groupId === variant.subtitleGroup : !variant.subtitleGroup));
+  }
   return variants.sort((a, b) => (b.height || 0) - (a.height || 0));
+}
+
+/**
+ * Keep only one variant of a master playlist — plus the `#EXT-X-MEDIA`
+ * renditions (audio/subtitle groups) that variant references. Pure.
+ *
+ * This is how a stream keeps the exact quality the operator picked without
+ * losing its sound: the stored upstream stays the *master* (the only URL
+ * that knows the audio renditions), and the upstream proxy rewrites the
+ * master down to the chosen variant before ffmpeg ever sees it. Returns
+ * null when the text is not a master or the variant is not in it, so the
+ * caller falls back to the untouched playlist.
+ */
+export function filterHlsMasterToVariant(text, baseUrl = '', variantUrl = '') {
+  const wanted = String(variantUrl || '');
+  if (!wanted || !/#EXT-X-STREAM-INF/.test(String(text || ''))) return null;
+  const parsed = parseHlsMaster(text, baseUrl);
+  const pathOf = (value) => { try { return new URL(value).pathname; } catch { return String(value || '').split(/[?#]/)[0]; } };
+  const chosen = parsed.find((v) => v.url === wanted)
+    || parsed.find((v) => pathOf(v.url) === pathOf(wanted));
+  if (!chosen) return null;
+  const keepGroups = new Set([chosen.audioGroup, chosen.subtitleGroup, chosen.videoGroup].filter(Boolean));
+  const lines = String(text).split(/\r?\n/);
+  const out = [];
+  let keepNextUri = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i];
+    const line = raw.trim();
+    if (line.startsWith('#EXT-X-STREAM-INF')) {
+      const uri = (lines[i + 1] || '').trim();
+      const resolved = uri && !uri.startsWith('#') ? resolveHlsUri(uri, baseUrl) : '';
+      keepNextUri = resolved === chosen.url || pathOf(resolved) === pathOf(chosen.url);
+      if (keepNextUri) out.push(raw);
+      continue;
+    }
+    if (line.startsWith('#EXT-X-I-FRAME-STREAM-INF')) continue;
+    if (line.startsWith('#EXT-X-MEDIA:')) {
+      const attrs = parseHlsAttrs(line);
+      const type = (attrs.TYPE || '').toUpperCase();
+      // Unreferenced renditions of the *other* groups go; the chosen
+      // variant's groups stay, and when the variant names no group at all
+      // every rendition stays (the bridge-master shape above).
+      if (keepGroups.size && type !== 'CLOSED-CAPTIONS' && !keepGroups.has(attrs['GROUP-ID'])) continue;
+      out.push(raw);
+      continue;
+    }
+    if (!line) {
+      // A blank line never consumes the URI slot of a STREAM-INF above it.
+      out.push(raw);
+      continue;
+    }
+    if (!line.startsWith('#')) {
+      if (keepNextUri) out.push(raw);
+      keepNextUri = false;
+      continue;
+    }
+    keepNextUri = false;
+    out.push(raw);
+  }
+  return out.join('\n');
+}
+
+/**
+ * The channel count an HLS `CHANNELS` value (or a layout string) means:
+ * "2" → 2, "5.1" → 6, "7.1" → 8, "6" → 6.
+ */
+export function hlsChannelCount(value) {
+  const text = String(value || '').trim();
+  if (text === '5.1') return 6;
+  if (text === '7.1') return 8;
+  const count = Number(text);
+  return Number.isFinite(count) && count > 0 ? count : null;
+}
+
+/**
+ * The audio codec an HLS CODECS string names ("avc1…,mp4a.40.2" → "aac",
+ * "…,ac-3" → "ac3"). Null when the string names no audio codec we know.
+ */
+export function hlsAudioCodec(codecs, typeHint = '') {
+  const tokens = String(codecs || '').split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+  const audio = tokens.find((t) => /^(mp4a|ac-3|ec-3|mp3|opus|flac|vorbis|dts)/.test(t))
+    || (typeHint === 'AUDIO' ? tokens[0] : null);
+  if (!audio) return null;
+  if (audio.startsWith('mp4a')) return 'aac';
+  if (audio.startsWith('ac-3')) return 'ac3';
+  if (audio.startsWith('ec-3')) return 'eac3';
+  return audio.split('.')[0];
+}
+
+/**
+ * One audio track, described the way a probe describes it, from an
+ * `#EXT-X-MEDIA` rendition's declared metadata — the fallback for when the
+ * rendition itself was never (or could not be) probed. Codec comes from the
+ * rendition's or the variant's CODECS, channels from CHANNELS, language
+ * from LANGUAGE.
+ */
+export function audioTrackFromRendition(rendition, codecsHint = '') {
+  if (!rendition) return null;
+  const codec = hlsAudioCodec(rendition.codecs, rendition.type) || hlsAudioCodec(codecsHint);
+  const channels = hlsChannelCount(rendition.channels);
+  const language = rendition.language || null;
+  if (!codec && channels == null && !language && !rendition.name) return null;
+  return {
+    codec,
+    channels,
+    channelLayout: rendition.channels || null,
+    language,
+    title: rendition.name || null,
+  };
+}
+
+/** Every distinct audio rendition of a master's variants, in first-seen order. */
+export function allHlsAudioRenditions(variants = []) {
+  const seen = new Set();
+  const out = [];
+  for (const variant of variants || []) {
+    for (const rendition of variant?.audios || []) {
+      if (!rendition?.url || seen.has(rendition.url)) continue;
+      seen.add(rendition.url);
+      out.push(rendition);
+    }
+  }
+  return out;
 }
 
 /**
@@ -2188,7 +2366,9 @@ export default {
   checkBinaries, binariesStatus, hardware, hardwareStatus, hardwarePending, detectHardware,
   ffmpegPath, ffprobePath, ffmpegEnv, libvaDriverCandidates, cacheUsable,
   runCommand, classifyBinaryFailure, parseVainfoOutput,
-  probe, parseProbeJson, parseHlsMaster, streamKind, nestedManifestKind, buildFfmpegArgs, buildFfprobeArgs,
+  probe, parseProbeJson, parseHlsMaster, filterHlsMasterToVariant, hlsChannelCount,
+  hlsAudioCodec, audioTrackFromRendition, allHlsAudioRenditions,
+  streamKind, nestedManifestKind, buildFfmpegArgs, buildFfprobeArgs,
   isDisguisedManifestUrl, isInitSegmentUrl, hlsExtensionPickyArgs,
   parseFfmpegVersion, ffmpegSupportsHlsExtensionPicky,
   parseHlsMediaDuration, parseDashMediaDuration, parseIsoDuration,

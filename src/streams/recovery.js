@@ -98,6 +98,11 @@ async function resolveFromResults(stream, results, {
   resolveTarget = registry.resolveTarget,
   prober = registry.probeCandidates,
   signal = null,
+  // Audio-only repair (a working but silent pre-fix separate-audio stream):
+  // only a candidate whose probe actually heard sound may replace the
+  // current stream — swapping one silent upstream for another (or an
+  // unverified one) would be churn without gain.
+  requireAudio = false,
 } = {}) {
   for (const result of results) {
     if (signal?.aborted) throw Object.assign(new Error('stream recovery aborted'), { name: 'AbortError' });
@@ -124,10 +129,14 @@ async function resolveFromResults(stream, results, {
       // still offers it; otherwise Full HD first, lower before higher — never
       // "the highest there is" just because a repair happened.
       const preferHeight = Number(stream.upstream?.height) || Number(stream.upstream?.probe?.video?.height) || registry.heightFromQuality(stream.upstream?.quality) || registry.PREFERRED_HEIGHT;
-      const playable = registry.preferredCandidate((candidates || []).filter((candidate) => candidate.ok === true && candidate.unverified !== true), { preferHeight });
+      const hasAudio = (candidate) => Array.isArray(candidate.probe?.audio) && candidate.probe.audio.length > 0;
+      const playable = registry.preferredCandidate((candidates || []).filter((candidate) => candidate.ok === true && candidate.unverified !== true && (!requireAudio || hasAudio(candidate))), { preferHeight });
       if (playable) return { candidate: { ...playable, sourceId: playable.sourceId || result.sourceId }, result, verified: true };
       // If ffprobe is explicitly disabled/unavailable, still let a fresh resolve
       // replace an expired URL. The playback caller will be told it is unverified.
+      // (Never for an audio repair: an unverified candidate cannot prove it
+      // carries the sound the repair exists for.)
+      if (requireAudio) continue;
       const unverified = registry.preferredCandidate((candidates || []).filter((candidate) => candidate.ok !== false && candidate.unverified === true), { preferHeight });
       if (unverified) return { candidate: { ...unverified, sourceId: unverified.sourceId || result.sourceId }, result, verified: false };
     } catch (error) {
@@ -209,6 +218,12 @@ async function refreshRecord(stream, candidate) {
 async function runAvailabilityCheck(stream, {
   reason = 'playback',
   autoRepair = getConfig().playlist?.autoRepairEnabled !== false,
+  // Manual-check only: a working-but-silent stream (pre-fix separate-audio
+  // HLS whose stored URL is the bare video variant) earns one re-resolve,
+  // adopted only when the fresh candidate actually has sound. Playback and
+  // scheduled maintenance never pass this — a silent source would otherwise
+  // pay a browser resolve on every start.
+  audioRepair = false,
   initialCheck = null,
   signal = null,
   prober = registry.probeCandidates,
@@ -222,8 +237,49 @@ async function runAvailabilityCheck(stream, {
   const check = initialCheck || (await checkStreams([targetFor(current)], { concurrency: 1, signal, prober })).results[0];
   if (!check) return { ok: false, stream: current, repaired: false, result: null, error: 'availability check returned no result' };
   if (check.state === 'working') {
-    readiness.markVerified(current, check);
-    return { ok: true, stream: current, repaired: false, verified: true, result: check };
+    const silentButFixable = audioRepair && autoRepair && check.audioMissing === true;
+    if (!silentButFixable) {
+      readiness.markVerified(current, check);
+      return { ok: true, stream: current, repaired: false, verified: true, result: check };
+    }
+    // Falls through to the refresh below with requireAudio: the stream stays
+    // playable either way, so a failed search keeps it (and its result keeps
+    // the audioMissing flag) instead of marking it failed.
+    const options = { reason, signal, prober, searchSource, searchAll, resolveTarget, requireAudio: true };
+    const fresh = await findFreshCandidate(current, options);
+    if (!fresh) {
+      log.info('recovery', `"${current.title}" plays without sound and no re-resolve found a version with audio — keeping the current upstream`, {
+        streamId: current.id, reason,
+      });
+      readiness.markVerified(current, check);
+      return { ok: true, stream: current, repaired: false, verified: true, result: check };
+    }
+    const updated = await refreshRecord(current, fresh.candidate);
+    if (!updated) {
+      return { ok: false, stream: null, repaired: false, verified: false, result: check, error: 'stream was deleted while it was being refreshed' };
+    }
+    const refreshedCheck = {
+      ...check,
+      audioMissing: false,
+      sourceId: updated.source_id || fresh.candidate.sourceId || '',
+      state: fresh.verified ? 'working' : 'unverified',
+      ok: fresh.verified,
+      error: null,
+      repairError: null,
+      repaired: true,
+      previousSourceId: current.source_id || '',
+      sourceChanged: Boolean(current.source_id && updated.source_id && current.source_id !== updated.source_id),
+      probe: fresh.candidate.probe || null,
+      probeMs: Number(fresh.candidate.probeMs) || null,
+    };
+    readiness.markVerified(updated, refreshedCheck);
+    log.info('recovery', `restored the sound of "${updated.title}" by re-resolving its upstream`, {
+      streamId: updated.id,
+      previousSource: current.source_id || '',
+      source: updated.source_id || '',
+      reason,
+    });
+    return { ok: true, stream: updated, repaired: true, verified: fresh.verified, result: refreshedCheck };
   }
   if (check.state === 'unverified') {
     // Don't treat missing ffprobe / disabled probing as a dead source, and don't

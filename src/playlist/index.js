@@ -856,12 +856,7 @@ export async function reorder(streamIds = []) {
 async function persistStream(stream, profile) {
   const saved = await store.createStream({
     ...stream,
-    candidate: {
-      url: stream.upstream?.url,
-      headers: stream.upstream?.headers,
-      probe: stream.upstream?.probe,
-      sourceId: stream.source_id,
-    },
+    candidate: store.candidateFromStream(stream),
     profile,
     title: stream.title,
     year: stream.year,

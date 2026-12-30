@@ -11,7 +11,9 @@ import crypto from 'node:crypto';
 import { log } from '../core/log.js';
 import { getConfig } from '../core/config.js';
 import { repo } from '../core/db.js';
-import { normaliseProfile, streamKind, formatResolution } from '../core/media.js';
+import {
+  normaliseProfile, streamKind, formatResolution, audioTrackFromRendition, allHlsAudioRenditions,
+} from '../core/media.js';
 
 const shortId = () => crypto.randomBytes(5).toString('hex');
 const token = () => crypto.randomBytes(12).toString('base64url');
@@ -23,6 +25,24 @@ const token = () => crypto.randomBytes(12).toString('base64url');
  * previews abandoned by closing the browser (see sweepEphemeralStreams).
  */
 export const EPHEMERAL_TTL_MINUTES = 60;
+
+/**
+ * The candidate that re-creates `stream` unchanged: its whole stored
+ * upstream (url, headers, probe, variants, HLS master/rendition fields), so
+ * a re-save — subtitle attach, profile or template change — cannot quietly
+ * drop the master reference (and with it the separate audio renditions) the
+ * way a hand-picked `{url, headers, probe}` candidate did.
+ */
+export function candidateFromStream(stream) {
+  const upstream = stream?.upstream || {};
+  return {
+    ...upstream,
+    url: upstream.url,
+    headers: upstream.headers || {},
+    probe: upstream.probe || null,
+    sourceId: stream?.source_id || null,
+  };
+}
 
 /** Create (and persist) a stream record from a resolved candidate. */
 export async function createStream({
@@ -66,6 +86,20 @@ export async function createStream({
     }
   }
   const normalised = normaliseProfile(profileInput, candidate?.probe || null);
+  // An HLS master whose sound lives in separate renditions must stay the
+  // upstream: the chosen variant's own media playlist carries picture only
+  // and would play silently in VLC, the preview and on the box. The variant
+  // is kept as the *chosen rendition* (the upstream proxy filters the master
+  // to it at playback), never as the URL. A muxed variant (no renditions)
+  // keeps its exact URL, as before.
+  const candidateRenditions = candidate?.audioRenditions || candidate?.audios || null;
+  const separateAudio = Array.isArray(candidateRenditions) && candidateRenditions.length > 0;
+  const masterUrl = candidate?.masterUrl || null;
+  const variantUrl = candidate?.variantUrl || (separateAudio && masterUrl ? candidate?.url || null : null);
+  const upstreamUrl = masterUrl && separateAudio ? masterUrl : candidate?.url;
+  const audioRenditions = separateAudio
+    ? candidateRenditions
+    : (Array.isArray(candidate?.variants) ? allHlsAudioRenditions(candidate.variants) : []);
   // The ephemeral flag lives in payload.meta so previews need no schema
   // migration; a re-save that carries an existing payload keeps the flag.
   let payload = existingPayload || {
@@ -86,7 +120,13 @@ export async function createStream({
     description,
     source_id: candidate?.sourceId || sourceId || existingSourceId || null,
     upstream: {
-      url: candidate?.url,
+      url: upstreamUrl,
+      // HLS master + chosen rendition: `url` is the master when the sound is
+      // in separate renditions (see above); `variantUrl` is the rendition
+      // the operator picked. Null for files, DASH and muxed HLS variants.
+      masterUrl: masterUrl && separateAudio ? masterUrl : (candidate?.masterUrl || null),
+      variantUrl: separateAudio ? variantUrl : (candidate?.variantUrl || null),
+      audioRenditions: audioRenditions.length ? audioRenditions : null,
       kind: candidate?.kind || null,
       headers: candidate?.headers || {},
       quality: candidate?.quality || null,
@@ -171,18 +211,39 @@ function audioLanguageName(language) {
 }
 
 /**
+ * The audio tracks of a stream as probe-shaped rows, from the best source
+ * the record has: the stored probe first, then the master's separate audio
+ * renditions (their declared CODECS/CHANNELS/LANGUAGE when nobody probed
+ * them). This is the fallback that keeps a separate-audio HLS title labelled
+ * — and the web preview deciding on real sound — even when its probe was
+ * taken from the video variant alone (streams saved before the prober
+ * merged renditions, or a rendition probe that timed out).
+ */
+export function audioTracksFor(stream) {
+  const audio = stream?.upstream?.probe?.audio;
+  const probed = (Array.isArray(audio) ? audio : audio ? [audio] : [])
+    .filter((track) => track && typeof track === 'object');
+  if (probed.length) return probed;
+  const renditions = stream?.upstream?.audioRenditions?.length
+    ? stream.upstream.audioRenditions
+    : allHlsAudioRenditions(stream?.upstream?.variants || []);
+  if (!renditions.length) return [];
+  const codecsHint = stream?.upstream?.variants?.[0]?.codecs || '';
+  return renditions.map((rendition) => audioTrackFromRendition(rendition, codecsHint)).filter(Boolean);
+}
+
+/**
  * The audio of a stream as one human-readable label, e.g. "AC-3 5.1 (NL)",
- * "5.1" or "AAC Stereo (EN) + AC-3 5.1". Empty when the probe knows no audio
- * (or only tracks whose fields are all unmappable).
+ * "5.1" or "AAC Stereo (EN) + AC-3 5.1". Empty when neither the probe nor
+ * the master's renditions know any audio (or only tracks whose fields are
+ * all unmappable).
  *
  * The relay plays the first audio track, but the playlist and the bouquet list
  * every track the probe found, so the operator sees what a title actually
  * carries — a film with a second audio track says so on the box.
  */
 export function audioLabelFor(stream) {
-  const audio = stream?.upstream?.probe?.audio;
-  if (!audio) return '';
-  const tracks = Array.isArray(audio) ? audio : [audio];
+  const tracks = audioTracksFor(stream);
   const labels = [];
   for (const track of tracks) {
     if (!track || typeof track !== 'object') continue;
@@ -257,6 +318,9 @@ export async function listStreams() {
     subtitleId: r.subtitle_id,
     season: r.upstream?.season || null,
     episode: r.upstream?.episode || null,
+    // The audio label (probe first, rendition metadata as fallback), so
+    // every listing surface can show the sound a title carries.
+    audio: audioLabelFor(r) || null,
     transcode: r.profile?.transcode ?? null,
     container: r.profile?.container || getConfig().transcode.container,
   }));
@@ -472,4 +536,4 @@ export function slugify(text) {
     .slice(0, 70) || 'stream';
 }
 
-export default { createStream, getStream, listStreams, removeStream, sweepEphemeralStreams, urlsFor, slugify, tokenExpiresAt, setUpstreamDuration, resolutionFor, audioLabelFor, EPHEMERAL_TTL_MINUTES };
+export default { createStream, candidateFromStream, getStream, listStreams, removeStream, sweepEphemeralStreams, urlsFor, slugify, tokenExpiresAt, setUpstreamDuration, resolutionFor, audioLabelFor, audioTracksFor, EPHEMERAL_TTL_MINUTES };

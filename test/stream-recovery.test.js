@@ -195,3 +195,63 @@ test('a repair keeps the resolution the item had, else takes Full HD — never s
   });
   assert.equal(lower.stream.upstream.url, 'https://cdn.example/fresh-480.m3u8');
 });
+
+test('audioRepair swaps a working-but-silent stream only for a candidate that has sound', async () => {
+  const silentCheck = (stream) => ({
+    streamId: stream.id, title: stream.title, sourceId: 'cinejoy', enabled: true,
+    state: 'working', ok: true, error: null, probeMs: 10,
+    audioMissing: true,
+    probe: { container: 'hls', durationSec: 90, video: { codec: 'h264', width: 1280, height: 720 }, audio: [], subtitleTracks: 0 },
+    variants: 0,
+  });
+  const search = async () => [{ title: 'The Matrix (1999)', year: 1999, kind: 'movie', sourceId: 'cinejoy', url: 'https://cinejoy.pk/watch/matrix' }];
+  const masterUrl = 'https://cdn.example/matrix/master.m3u8';
+  const rig = (freshProbe) => ({
+    searchSource: search,
+    searchAll: async () => { throw new Error('fallback provider search should not run'); },
+    resolveTarget: async () => ({ candidates: [{ url: masterUrl, sourceId: 'cinejoy', kind: 'hls', headers: { Referer: 'https://cinejoy.pk/' } }] }),
+    prober: async (candidates) => candidates.map((candidate) => (candidate.url === masterUrl
+      ? { ...candidate, ok: true, probe: freshProbe, probeMs: 25 }
+      : { ...candidate, ok: true, probe: { ...probe, audio: [] }, probeMs: 25 })),
+  });
+
+  // A re-resolve that finds the master (sound merged into its probe) heals
+  // the item; the public URL/token stay put.
+  const healed = await makeStream('audio-heal');
+  const fixed = await recovery.ensureStreamReady(healed, {
+    reason: 'manual-playlist-check', autoRepair: true, audioRepair: true,
+    initialCheck: silentCheck(healed), ...rig(probe),
+  });
+  assert.equal(fixed.ok, true);
+  assert.equal(fixed.repaired, true);
+  assert.equal(fixed.result.audioMissing, false);
+  assert.equal(fixed.stream.upstream.url, masterUrl);
+  assert.equal(fixed.stream.token, healed.token);
+
+  // A re-resolve that is just as silent keeps the original stream — it still
+  // plays — and the result keeps the flag for the UI.
+  const stuck = await makeStream('audio-stuck');
+  const kept = await recovery.ensureStreamReady(stuck, {
+    reason: 'manual-playlist-check', autoRepair: true, audioRepair: true,
+    initialCheck: silentCheck(stuck), ...rig({ ...probe, audio: [] }),
+  });
+  assert.equal(kept.ok, true);
+  assert.equal(kept.repaired, false);
+  assert.equal(kept.result.audioMissing, true);
+  assert.equal(kept.stream.upstream.url, stuck.upstream.url);
+
+  // Without the explicit audioRepair opt-in (playback, scheduled sweeps) a
+  // silent-but-working stream is left exactly as it was: no searches at all.
+  const plain = await makeStream('audio-untouched');
+  let searches = 0;
+  const untouched = await recovery.ensureStreamReady(plain, {
+    reason: 'playback', autoRepair: true,
+    initialCheck: silentCheck(plain),
+    searchSource: async () => { searches += 1; return []; },
+    searchAll: async () => { searches += 1; return { results: [] }; },
+    prober: async () => { throw new Error('no probing on the working path'); },
+  });
+  assert.equal(untouched.ok, true);
+  assert.equal(untouched.repaired, false);
+  assert.equal(searches, 0);
+});

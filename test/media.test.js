@@ -19,6 +19,7 @@ import {
   buildFfprobeArgs, isDisguisedManifestUrl, isInitSegmentUrl, hlsExtensionPickyArgs,
   parseFfmpegVersion, ffmpegSupportsHlsExtensionPicky,
   parseHlsMediaDuration, parseDashMediaDuration, parseIsoDuration, audioOnlyReason,
+  filterHlsMasterToVariant, audioTrackFromRendition, allHlsAudioRenditions,
 } from '../src/core/media.js';
 
 const PROBE_1080P_H264 = {
@@ -1149,3 +1150,64 @@ test('ISO-8601 durations and static DASH MPDs give their length', () => {
   assert.equal(parseDashMediaDuration('<MPD></MPD>'), null);
 });
 
+
+test('parseHlsMaster keeps the separate audio renditions of each variant', () => {
+  // The Cinezo-family shape: picture and sound are different playlists, the
+  // variant only *references* its audio group. Dropping the EXT-X-MEDIA
+  // lines (the old parser) made the variant a silent stream.
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-nl",NAME="Dutch",LANGUAGE="nl",DEFAULT=YES,CHANNELS="2",URI="audio/nl.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-en",NAME="English",LANGUAGE="en",CHANNELS="5.1",URI="audio/en.m3u8"',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="Dutch",LANGUAGE="nl",URI="subs/nl.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="aud-nl",SUBTITLES="subs"',
+    '1080/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720,CODECS="avc1.640028",AUDIO="aud-en"',
+    '720/index.m3u8',
+  ].join('\n');
+  const variants = parseHlsMaster(master, 'https://cdn.example.com/hls/');
+  assert.equal(variants.length, 2);
+  const top = variants[0];
+  assert.equal(top.height, 1080);
+  assert.equal(top.audioGroup, 'aud-nl');
+  assert.deepEqual(top.audios.map((a) => a.url), ['https://cdn.example.com/hls/audio/nl.m3u8']);
+  assert.equal(top.audios[0].language, 'nl');
+  assert.equal(top.audios[0].name, 'Dutch');
+  assert.equal(top.audios[0].default, true);
+  assert.equal(top.subtitles.length, 1);
+  assert.equal(variants[1].audios[0].language, 'en', 'each variant keeps its own group');
+  assert.equal(variants[1].audios[0].channels, '5.1');
+  assert.equal(allHlsAudioRenditions(variants).length, 2);
+
+  // A rendition's declared metadata becomes a probe-shaped audio track.
+  assert.deepEqual(
+    audioTrackFromRendition({ codecs: 'mp4a.40.2', channels: '5.1', language: 'nl', name: 'Dutch' }),
+    { codec: 'aac', channels: 6, channelLayout: '5.1', language: 'nl', title: 'Dutch' },
+  );
+  assert.equal(audioTrackFromRendition({ codecs: 'ac-3', channels: '2' }).codec, 'ac3');
+  assert.equal(audioTrackFromRendition(null), null);
+});
+
+test('filterHlsMasterToVariant keeps the chosen variant and its audio group only', () => {
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:6',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-nl",NAME="Dutch",URI="audio/nl.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-en",NAME="English",URI="audio/en.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,AUDIO="aud-nl"',
+    '1080/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720,AUDIO="aud-en"',
+    '720/index.m3u8',
+    '',
+  ].join('\n');
+  const filtered = filterHlsMasterToVariant(master, 'https://cdn.example.com/hls/master.m3u8', 'https://cdn.example.com/hls/720/index.m3u8');
+  assert.ok(filtered, 'the chosen variant is in the master');
+  assert.equal((filtered.match(/#EXT-X-STREAM-INF/g) || []).length, 1, 'exactly one variant survives');
+  assert.ok(filtered.includes('720/index.m3u8'));
+  assert.ok(!filtered.includes('1080/index.m3u8'), 'the other variant is gone');
+  assert.ok(filtered.includes('GROUP-ID="aud-en"'), 'its audio rendition stays');
+  assert.ok(!filtered.includes('GROUP-ID="aud-nl"'), 'the other audio group is gone');
+  // Unknown variant / non-master input: no filtering (caller keeps the original).
+  assert.equal(filterHlsMasterToVariant(master, 'https://cdn.example.com/hls/master.m3u8', 'https://cdn.example.com/hls/480/index.m3u8'), null);
+  assert.equal(filterHlsMasterToVariant('#EXTM3U\n#EXTINF:9.0,\nseg.ts\n', 'https://cdn.example.com/x.m3u8', 'https://cdn.example.com/x.m3u8'), null);
+});

@@ -997,7 +997,7 @@ async function attachSubtitleToStream(stream, fetched) {
   };
   await store.createStream({
     ...stream,
-    candidate: { url: stream.upstream.url, headers: stream.upstream.headers, probe: stream.upstream.probe, sourceId: stream.source_id },
+    candidate: store.candidateFromStream(stream),
     profile: stream.profile, title: stream.title, year: stream.year, kind: stream.kind,
   });
   relay.stopSession(stream.id, 'subtitle changed');
@@ -1104,7 +1104,7 @@ router.post('/streams/:id/profile', wrap(async (req, res) => {
   stream.profile = profile;
   await store.createStream({
     ...stream,
-    candidate: { url: stream.upstream.url, headers: stream.upstream.headers, probe: stream.upstream.probe, sourceId: stream.source_id },
+    candidate: store.candidateFromStream(stream),
     profile, title: stream.title, year: stream.year, kind: stream.kind,
   });
   relay.stopSession(stream.id, 'profile changed');

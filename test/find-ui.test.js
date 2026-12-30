@@ -698,3 +698,44 @@ test('the quality matrix lists an episode in every row it has a format for', () 
   const byQuality = Object.fromEntries(rows.map((row) => [row.quality, row.episodes.map((ep) => ep.episode)]));
   assert.deepEqual(byQuality, { '2160p': [1, 2], '1080p': [1, 2, 3], '480p': [1] });
 });
+
+test('expanding an HLS master keeps the master URL for separate-audio variants', () => {
+  // The Cinezo shape: each quality's playlist is picture-only and the sound
+  // is an audio rendition of the master. Picking a quality used to store
+  // the variant URL — a silent upstream — so expansion now keeps the
+  // master and records the rendition, while muxed variants keep their URL.
+  const app = loadApp();
+  const master = {
+    url: 'https://cdn.example/hls/master.m3u8', quality: '1080p', label: 'source',
+    sourceId: 'cinezo', ok: true, headers: { Referer: 'https://cinezo.st/' },
+    probe: { video: { codec: 'h264', width: 1920, height: 1080 }, audio: [{ codec: 'aac', channels: 2 }], subtitles: [] },
+    variants: [
+      { url: 'https://cdn.example/hls/1080/index.m3u8', height: 1080, width: 1920, bandwidth: 6000000, audios: [{ url: 'https://cdn.example/hls/audio/nl.m3u8', name: 'Dutch', language: 'nl', channels: '2' }] },
+      { url: 'https://cdn.example/hls/720/index.m3u8', height: 720, width: 1280, bandwidth: 2200000, audios: [{ url: 'https://cdn.example/hls/audio/nl.m3u8', name: 'Dutch', language: 'nl', channels: '2' }] },
+    ],
+  };
+  const muxed = {
+    url: 'https://cdn.example/muxed/master.m3u8', quality: '1080p', label: 'source',
+    sourceId: 'overlook', ok: true, headers: {},
+    probe: { video: { codec: 'h264', width: 1920, height: 1080 }, audio: [{ codec: 'aac', channels: 2 }], subtitles: [] },
+    variants: [
+      { url: 'https://cdn.example/muxed/1080/index.m3u8', height: 1080, width: 1920, bandwidth: 6000000, audios: [] },
+    ],
+  };
+  const out = JSON.parse(app.run(`JSON.stringify(expandCandidateQualities([${JSON.stringify(master)}, ${JSON.stringify(muxed)}]))`));
+  const hd = out.find((c) => c.quality === '1080p' && c.sourceId === 'cinezo');
+  const sd = out.find((c) => c.quality === '720p');
+  assert.ok(hd && sd, 'both separate-audio qualities survive dedupe (they share the master URL)');
+  assert.equal(hd.url, 'https://cdn.example/hls/master.m3u8', 'the upstream stays the master that knows the audio');
+  assert.equal(hd.variantUrl, 'https://cdn.example/hls/1080/index.m3u8');
+  assert.equal(hd.audios[0].language, 'nl');
+  const muxedHd = out.find((c) => c.sourceId === 'overlook');
+  assert.equal(muxedHd.url, 'https://cdn.example/muxed/1080/index.m3u8', 'a muxed variant keeps its exact URL');
+
+  // …and the payload posted to /api/streams carries those fields (this is
+  // where they used to be dropped on the floor).
+  const payload = JSON.parse(app.run(`JSON.stringify(candidatePayload(${JSON.stringify(hd)}, 'cinezo'))`));
+  assert.equal(payload.url, 'https://cdn.example/hls/master.m3u8');
+  assert.equal(payload.variantUrl, 'https://cdn.example/hls/1080/index.m3u8');
+  assert.equal(payload.audioRenditions[0].name, 'Dutch');
+});

@@ -291,7 +291,7 @@ function playerItem(entry, index, baseUrl) {
     height: Number(stream.upstream?.height) || Number(probe?.video?.height) || null,
     resolution: store.resolutionFor(stream),
     videoCodec: probe?.video?.codec || null,
-    audioCodec: (Array.isArray(probe?.audio) ? probe.audio[0]?.codec : probe?.audio?.codec) || null,
+    audioCodec: store.audioTracksFor(stream)[0]?.codec || null,
     audio: store.audioLabelFor(stream) || null,
     durationSec: Number(probe?.durationSec) || Number(stream.upstream?.durationSec) || null,
     subtitle: stream.profile?.subtitlePath

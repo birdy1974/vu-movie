@@ -289,6 +289,10 @@ const VMPlaylist = (() => {
     const probe = probeLine(health);
     if (health.state === 'working') {
       const ms = health.probeMs ? ` (${Math.round(health.probeMs / 1000)} s)` : '';
+      // Plays, but the probe heard no audio: either the source really is
+      // picture-only, or (pre-fix separate-audio HLS) the stored link is the
+      // video variant and the sound is in a rendition it no longer reaches.
+      if (health.audioMissing) return tag(`working${probe} · no audio found`, 'warn');
       return tag(`${health.repaired ? 'refreshed' : 'working'}${probe}${ms}`, 'ok');
     }
     if (health.state === 'dead') return tag('not working', 'err');
@@ -314,7 +318,10 @@ const VMPlaylist = (() => {
       const refreshed = health.repaired
         ? ` · automatically refreshed${health.sourceChanged ? ` from ${health.previousSourceId || 'the old provider'} to ${health.sourceId || 'a new provider'}` : ''}`
         : '';
-      return `checked${health.at ? ` ${fmtTime(health.at)}` : ''}${found ? ` — ${found}` : ''}${refreshed}`;
+      const silent = health.audioMissing
+        ? ' · no audio track found — this source may carry picture only, or its sound is in a separate playlist the stored link does not reach; re-resolving the title in Search fixes the latter'
+        : '';
+      return `checked${health.at ? ` ${fmtTime(health.at)}` : ''}${found ? ` — ${found}` : ''}${refreshed}${silent}`;
     }
     if (health.state === 'unverified') {
       const detail = health.error || 'probing is switched off in Settings or ffprobe is missing';
@@ -1220,7 +1227,22 @@ const VMPlaylist = (() => {
     const markPlaying = () => {
       if (stopped) return;
       statusEl.className = 'meta ok-text';
-      statusEl.textContent = note.web ? `playing — ${note.web}` : 'playing';
+      statusEl.textContent = video.muted
+        ? 'playing muted — the browser blocked autoplay with sound; use the speaker control to unmute'
+        : (note.web ? `playing — ${note.web}` : 'playing');
+    };
+    // Browsers reject play() when autoplay-with-sound is blocked; retrying
+    // muted starts the picture immediately instead of a dead "press Play"
+    // frame, and the native controls let the user unmute (same pattern as
+    // player.js).
+    const mutedRetry = (startPlaybackAgain) => () => {
+      if (stopped || failed) return false;
+      video.muted = true;
+      const again = startPlaybackAgain();
+      if (again && typeof again.catch === 'function') again.catch(() => {
+        if (!stopped && !failed) statusEl.textContent = 'ready — press Play to start';
+      });
+      return true;
     };
     video.addEventListener('playing', markPlaying);
     statusEl.innerHTML = '<span class="spin"></span> starting the MPEG-TS relay and buffering…';
@@ -1255,11 +1277,15 @@ const VMPlaylist = (() => {
           fallback(`Web preview failed: ${explainPlaybackFailure(reason)}. “open in VLC” always plays the same URL.`);
         });
         player.load();
+        const retryMuted = mutedRetry(() => player.play());
         player.play().catch(() => {
-          // Autoplay is blocked (or the source never starts): only offer
-          // "press Play" when nothing has failed — an error message must not be
-          // overwritten by this hint a moment later.
-          if (!stopped && !failed) statusEl.textContent = 'ready — press Play to start';
+          // Autoplay with sound was blocked: retry muted so the picture
+          // starts; mutedRetry falls back to "press Play" if that fails too.
+          // The hint is only offered when nothing has failed — an error
+          // message must not be overwritten by it a moment later.
+          if (!retryMuted()) {
+            if (!stopped && !failed) statusEl.textContent = 'ready — press Play to start';
+          }
         });
       } catch (error) {
         fallback(`Could not start the browser transmuxer: ${error.message}`);
@@ -1271,8 +1297,9 @@ const VMPlaylist = (() => {
       // the subtitles and picks a codec the browser reported.
       video.src = webUrl || urls.raw || urls.ts;
       video.addEventListener('error', () => fallback('This browser cannot play the relay natively and MPEG-TS transmuxing is unavailable.'), { once: true });
+      const retryMutedNative = mutedRetry(() => video.play());
       video.play().catch(() => {
-        if (!stopped && !failed) statusEl.textContent = 'ready — press Play to start';
+        if (!retryMutedNative() && !stopped && !failed) statusEl.textContent = 'ready — press Play to start';
       });
     }
 
