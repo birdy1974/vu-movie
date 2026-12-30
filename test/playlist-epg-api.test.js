@@ -78,3 +78,50 @@ test('bouquet + EPG pushes cannot interleave, and a failure does not block later
   await assert.rejects(serialPlaylistPush(async () => { throw new Error('broken FTP'); }), /broken FTP/);
   assert.equal(await serialPlaylistPush(async () => 'still works'), 'still works');
 });
+
+test('a plot found during the push is published in the same push', async (t) => {
+  // Regression: enrichment used to run AFTER the bouquet push, on copies of
+  // the entries, while the EPG was built from the bouquet's pre-enrichment
+  // objects — a plot fetched at push time never reached the box, and every
+  // plot-less entry published "No plot available" until some later push
+  // found it stored. Enrichment now runs first, on the pushed objects.
+  const { publishPlaylist } = await import('../src/playlist/publish.js');
+  const { buildBouquet } = await import('../src/enigma2/index.js');
+  const playlist = await import('../src/playlist/index.js');
+  const stream = await store.createStream({ title: 'Enrich Film', year: 2024, candidate: { url: 'http://cdn.test/enrich.mp4', kind: 'file' } });
+  await playlist.saveItems([{ streamId: stream.id, enabled: true }]);
+
+  const fileFetch = globalThis.fetch;
+  const oldKey = config.getConfig().metadata.tmdbApiKey;
+  config.getConfig().metadata.tmdbApiKey = 'fixture-key';
+  globalThis.fetch = async (url, options) => {
+    if (String(url).includes('themoviedb.org')) {
+      return new Response(JSON.stringify({ results: [{ id: 7, title: 'Enrich Film', release_date: '2024-03-01', overview: 'An enriched plot.' }] }), { status: 200 });
+    }
+    return fileFetch(url, options);
+  };
+  t.after(() => { globalThis.fetch = fileFetch; config.getConfig().metadata.tmdbApiKey = oldKey; });
+
+  const pushedEntries = [];
+  const files = new Map();
+  const transportForEpg = (_cfg, dir) => ({
+    list: () => new Set(files.get(dir)?.keys() || []),
+    read: (name) => files.get(dir)?.get(name) ?? null,
+    writeAtomic: (name, content) => { if (!files.has(dir)) files.set(dir, new Map()); files.get(dir).set(name, content); },
+  });
+
+  const outcome = await publishPlaylist('http://nas:8080', { reason: 'test' }, {
+    pushBouquet: async (entries, { name }) => {
+      pushedEntries.push(...entries);
+      return { ok: true, reloadOk: true, bouquet: buildBouquet({ name, entries }) };
+    },
+    transportForEpg,
+  });
+  assert.equal(outcome.result.ok, true);
+  assert.equal(pushedEntries.length, 1);
+  assert.equal(pushedEntries[0].plot, 'An enriched plot.', 'the bouquet push itself carries the enriched entry');
+  assert.equal(outcome.epg.plots.missing, 0);
+  const published = JSON.parse(files.get('/etc/epgimport').get('vumovie.json'));
+  assert.equal(published.items.length, 1);
+  assert.equal(published.items[0].plot, 'An enriched plot.', 'and the EPG published in the same push carries it too');
+});

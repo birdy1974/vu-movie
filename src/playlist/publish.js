@@ -80,13 +80,21 @@ export async function bouquetEntries(baseUrl) {
  * @returns {{ built, warnings, result, epg }} — `result.ok` says whether the
  *   bouquets are on the box; `epg` is the EPG outcome (null on dry runs/failures)
  */
-export async function publishPlaylist(baseUrl, { dryRun = false, serviceType = null, reason = 'manual' } = {}, { pushBouquet = enigma2.pushBouquet } = {}) {
+export async function publishPlaylist(baseUrl, { dryRun = false, serviceType = null, reason = 'manual' } = {}, { pushBouquet = enigma2.pushBouquet, transportForEpg = undefined } = {}) {
   const outcome = await serialPlaylistPush(async () => {
     const built = await playlist.bouquets(baseUrl, { serviceType: Number(serviceType) || null });
     const warnings = built.warnings || [];
     const entries = await bouquetEntries(baseUrl);
-    const movieEntries = entries.filter((entry) => !isSeriesEntry(entry));
-    const seriesEntries = entries.filter(isSeriesEntry);
+    // Plots come stored on the stream records (add time + backfill); the
+    // bounded lookup is only a last resort for entries without one. It runs
+    // BEFORE the bouquet push, on the very objects the push then writes:
+    // enriching copies after the push (the old order) fetched plots into
+    // objects nobody read, so every plot-less entry published
+    // "No plot available" until some later push happened to find it stored.
+    // A dry run builds only — it must not mutate stream records either.
+    const publishEntries = dryRun ? entries : await enrichEpgPlots(entries);
+    const movieEntries = publishEntries.filter((entry) => !isSeriesEntry(entry));
+    const seriesEntries = publishEntries.filter(isSeriesEntry);
 
     const pushOne = async (label, bouquet, list) => {
       if (!list.length) return { ok: true, skipped: true, label };
@@ -115,9 +123,6 @@ export async function publishPlaylist(baseUrl, { dryRun = false, serviceType = n
         epg = { state: 'error', message: 'Bouquet uploaded but reload failed; EPG import not requested. Restore OpenWebif and push again.' };
       } else {
         try {
-          // Plots come stored on the stream records (add time + backfill);
-          // the bounded lookup is only a last resort for entries without one.
-          const enriched = await enrichEpgPlots(entries);
           // The pushed bouquets carry the enriched entries (with their season
           // status): the EPG title is paired with the service entries the
           // bouquet actually recorded, so the status rides the EPG too.
@@ -125,14 +130,14 @@ export async function publishPlaylist(baseUrl, { dryRun = false, serviceType = n
             movieResult.bouquet,
             ...(seriesResult.bouquet ? [seriesResult.bouquet] : []),
           ].filter((bouquet) => bouquet && bouquet.text);
-          epg = pushPlaylistEpg(enriched, epgBouquets, getConfig().enigma2);
-          const missing = enriched.filter((entry) => !String(entry.plot || '').trim()).length;
-          epg.plots = { total: enriched.length, missing };
+          epg = pushPlaylistEpg(publishEntries, epgBouquets, getConfig().enigma2, transportForEpg ? { transportFor: transportForEpg } : {});
+          const missing = publishEntries.filter((entry) => !String(entry.plot || '').trim()).length;
+          epg.plots = { total: publishEntries.length, missing };
           if (missing && providersConfigured()) {
-            epg.message += ` ${missing} of ${enriched.length} plots are still missing; they are being looked up in the background — push again later to publish them.`;
+            epg.message += ` ${missing} of ${publishEntries.length} plots are still missing; they are being looked up in the background — push again later to publish them.`;
             backfillStoredPlots({ reason: 'bouquet-push' }).catch(() => {});
           } else if (missing) {
-            epg.message += ` ${missing} of ${enriched.length} entries have no plot (no TMDB/OMDB key in Settings → Metadata).`;
+            epg.message += ` ${missing} of ${publishEntries.length} entries have no plot (no TMDB/OMDB key in Settings → Metadata).`;
           }
         } catch (err) {
           epg = { state: 'error', message: `Bouquet pushed, but EPG setup failed: ${errorText(err)}` };

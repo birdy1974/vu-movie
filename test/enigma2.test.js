@@ -26,6 +26,25 @@ test('serviceRef builds a valid 4097 reference', () => {
   assert.ok(ref.endsWith(':Dune Part Two (2024)'));
 });
 
+test('serviceRef identities are stable per URL and unique across URLs', async () => {
+  const { epgIdentity } = await import('../src/enigma2/epg.js');
+  const identityOf = (ref) => epgIdentity(ref);
+  const a = serviceRef({ url: 'http://nas:8080/s/aaa/x.ts', name: 'A' });
+  const renamed = serviceRef({ url: 'http://nas:8080/s/aaa/x.ts', name: 'A renamed' });
+  assert.equal(identityOf(a), identityOf(renamed), 'the EPG identity follows the stream URL, not the label');
+  // 500 distinct URLs must not collide in the (sid, tsid, onid) namespace —
+  // the old 16-bit SID with tsid/onid pinned at 0 collided by the hundred
+  // and made whole EPG pushes refuse to publish.
+  const seen = new Set();
+  for (let i = 0; i < 500; i += 1) {
+    const key = identityOf(serviceRef({ url: `http://nas:8080/s/tok${i}/x.ts`, name: `T${i}` }));
+    assert.ok(!seen.has(key), `duplicate EPG identity at entry ${i}`);
+    seen.add(key);
+  }
+  // Explicit values still win over derivation.
+  assert.match(serviceRef({ url: 'http://nas/x.ts', name: 'X', sid: 0x1234, tsid: 5, onid: 6 }), /^#SERVICE 4097:0:1:1234:0005:0006:/);
+});
+
 test('buildBouquet writes NAME, entries, descriptions and season separators', () => {
   const bouquet = buildBouquet({
     name: 'vu-movie', serviceType: 4097,

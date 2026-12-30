@@ -299,9 +299,9 @@ export const repo = {
     return [...mem.streams.values()].find((s) => s.id === id || s.token === id) || null;
   },
 
-  async listStreams(limit = 200) {
+  async listStreams(limit = 200, offset = 0) {
     if (pool) {
-      const res = await query('select * from streams order by created_at desc limit $1', [limit]).catch(() => null);
+      const res = await query('select * from streams order by created_at desc limit $1 offset $2', [limit, offset]).catch(() => null);
       if (res) {
         return res.rows.map((r) => ({
           ...r,
@@ -311,7 +311,9 @@ export const repo = {
         }));
       }
     }
-    return [...mem.streams.values()].sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, limit);
+    return [...mem.streams.values()]
+      .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))
+      .slice(offset, offset + limit);
   },
 
   async deleteStream(id) {

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { buildBouquet } from '../src/enigma2/index.js';
-import { epgItems, buildXmltv, buildChannels, buildSource, pushPlaylistEpg, readPlaylistEpgStatus, assertNoExternalEpgCollisions, epgIdentity, EPG_DIR, HELPER_DIR, STATUS_DIR } from '../src/enigma2/epg.js';
+import { epgItems, buildXmltv, buildChannels, buildSource, pushPlaylistEpg, readPlaylistEpgStatus, externalEpgCollisions, epgIdentity, EPG_DIR, HELPER_DIR, STATUS_DIR } from '../src/enigma2/epg.js';
 import { enrichEpgPlots } from '../src/enigma2/epg-metadata.js';
 
 const entries = [
@@ -38,12 +38,18 @@ test('EPG identity ignores bouquet references and 1:64 markers', () => {
   assert.equal(epgIdentity('5002:0:1:0001:0000:0000:0:0:0:0:http%3a//nas/m:Movie'), '1:0:0');
 });
 
-test('EPG identity collisions are rejected rather than attaching a plot to the wrong service', () => {
+test('duplicate EPG identities keep the first service and report the rest, never the whole push', () => {
   const lines = bouquet.text.split('\n');
   const first = lines.find((line) => line.startsWith('#SERVICE '));
   const indices = lines.map((line, i) => line.startsWith('#SERVICE ') ? i : -1).filter((i) => i >= 0);
   lines[indices[1]] = first;
-  assert.throws(() => epgItems(entries, { text: lines.join('\n') }), /duplicate bouquet EPG identity/);
+  const dropped = [];
+  const items = epgItems(entries, { text: lines.join('\n') }, { onDuplicate: (d) => dropped.push(d) });
+  assert.equal(items.length, 1, 'the first service keeps the shared identity');
+  assert.equal(items[0].title, 'Amélie & Co (2001)');
+  assert.equal(dropped.length, 1);
+  assert.equal(dropped[0].title, 'Other');
+  assert.equal(dropped[0].key, epgIdentity(items[0].ref));
 });
 
 
@@ -55,10 +61,16 @@ test('EPG collisions ignore service type and namespace, and never overwrite anot
   assert.equal(epgIdentity(external), epgIdentity(items[0].ref));
   const files = new Map([['userbouquet.other.tv', external]]);
   const receiver = { list: () => new Set(files.keys()), read: (name) => files.get(name) };
-  assert.throws(() => assertNoExternalEpgCollisions(items, bouquet, receiver), /refusing to replace another service/);
+  // Reported, not fatal: the push drops this one item (the other bouquet
+  // keeps its EPG) and publishes the rest.
+  const colliding = externalEpgCollisions(items, bouquet, receiver);
+  assert.equal(colliding.length, 1);
+  assert.equal(colliding[0].title, items[0].title);
+  assert.equal(colliding[0].externalBouquet, 'userbouquet.other.tv');
+  // The same movie added to another bouquet intentionally shares its EPG.
   parts[10] = items[0].ref.split(':')[10];
   files.set('userbouquet.other.tv', `#SERVICE ${parts.join(':')}`);
-  assert.doesNotThrow(() => assertNoExternalEpgCollisions(items, bouquet, receiver));
+  assert.deepEqual(externalEpgCollisions(items, bouquet, receiver), []);
 });
 
 function fakeReceiver() {
@@ -169,5 +181,22 @@ test('EPG follows the written order of a bouquet with series blocks and skips th
     list: () => new Set(seasons.fileNames),
     read: (name) => (name === seasons.fileName ? seasons.text : seasons.children.find((child) => child.fileName === name)?.text),
   };
-  assert.doesNotThrow(() => assertNoExternalEpgCollisions(seasonItems, seasons, receiver));
+  assert.deepEqual(externalEpgCollisions(seasonItems, seasons, receiver), []);
+});
+
+test('a push with an external EPG collision drops only that entry and says so', () => {
+  const receiver = fakeReceiver();
+  const items = epgItems(entries, bouquet);
+  const parts = items[0].ref.split(':');
+  parts[10] = 'http%3a//other/stream';
+  receiver.files.get('/etc/enigma2').set('userbouquet.other.tv', `#SERVICE ${parts.join(':')}\n`);
+  const result = pushPlaylistEpg(entries, bouquet, {}, { transportFor: receiver.transportFor, requestId: 'drop-one', now: Date.UTC(2026, 9, 30) });
+  assert.equal(result.state, 'queued');
+  assert.equal(result.items, 1, 'the non-colliding entry is still published');
+  assert.deepEqual(result.skippedExternalCollisions, ['Amélie & Co (2001)']);
+  assert.match(result.message, /Left out of the EPG/);
+  assert.match(result.message, /userbouquet\.other\.tv/);
+  const published = JSON.parse(receiver.files.get(EPG_DIR).get('vumovie.json'));
+  assert.deepEqual(published.items.map((item) => item.title), ['Other']);
+  assert.ok(!receiver.files.get(EPG_DIR).get('vumovie.xml').includes('Amélie'));
 });

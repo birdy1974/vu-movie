@@ -5,7 +5,8 @@
  *
  *   userbouquet.vumovie.tv
  *     #NAME vu-movie (TV)
- *     #SERVICE 4097:0:1:0:0:0:0:0:0:0:http%3a//192.168.1.10%3a8080/s/<token>/x.ts:Title (2024) [NL]
+ *     #SERVICE 4097:0:1:1A2B:3C4D:5E6F:0:0:0:0:http%3a//192.168.1.10%3a8080/s/<token>/x.ts:Title (2024) [NL]
+ *     (the three hex words are the service's EPG identity, hashed from its URL)
  *     #DESCRIPTION Title (2024) — 1080p · NL subs
  *
  *   bouquets.tv  (one line per bouquet, added only once)
@@ -30,7 +31,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { log, truncate } from '../core/log.js';
 import {
@@ -46,23 +47,34 @@ export function encodeE2Url(url) {
     .replace(/\s/g, '%20');
 }
 
-/** Service reference: <type>:0:1:<sid>:<tsid>:<onid>:0:0:0:0:<url>:<name> */
-export function serviceRef({ url, name, type = 4097, sid = null, tsid = 0, onid = 0 }) {
+/**
+ * Service reference: <type>:0:1:<sid>:<tsid>:<onid>:0:0:0:0:<url>:<name>
+ *
+ * The (sid, tsid, onid) triple is the service's identity everywhere in
+ * Enigma2 — EPG included (see epg.js). It used to be a 16-bit hash of the
+ * URL with tsid/onid pinned at 0, which failed twice over: our own
+ * entries started colliding (birthday bound: ~300 items), and every
+ * other bouquet on the box shares the same (sid, 0, 0) namespace, so an
+ * IPTV list with sequential SIDs collided too. One collision made the
+ * whole EPG push refuse to publish and the box kept whatever EPG a
+ * much earlier push had imported. The triple is now three 16-bit words
+ * of the URL's SHA-256: stable per URL, and collisions — ours or with
+ * anyone else's bouquet — are a 48-bit coincidence. Explicit sid/tsid/
+ * onid arguments still win when a caller provides them.
+ */
+export function serviceRef({ url, name, type = 4097, sid = null, tsid = null, onid = null }) {
   const cleanName = String(name || 'vu-movie').replace(/:/g, '-').replace(/\s+/g, ' ').trim().slice(0, 60);
-  const id = sid || hashCode(url);
-  const sidHex = (id % 0xffff).toString(16).padStart(4, '0').toUpperCase();
+  if (sid === null || tsid === null || onid === null) {
+    const digest = createHash('sha256').update(String(url)).digest('hex');
+    sid ??= Number.parseInt(digest.slice(0, 4), 16);
+    tsid ??= Number.parseInt(digest.slice(4, 8), 16);
+    onid ??= Number.parseInt(digest.slice(8, 12), 16);
+  }
+  const hexWord = (value) => (Number(value) % 0x10000).toString(16).padStart(4, '0').toUpperCase();
   // Normalised, not taken verbatim: a type Enigma2 does not know produces an
   // entry that zaps to a black screen and logs nothing on this side.
   const serviceType = normaliseEnigma2ServiceType(type, 4097);
-  return `#SERVICE ${serviceType}:0:1:${sidHex}:${tsid.toString(16).padStart(4, '0')}:${onid.toString(16).padStart(4, '0')}:0:0:0:0:${encodeE2Url(url)}:${cleanName}`;
-}
-
-function hashCode(text) {
-  let hash = 0;
-  for (let i = 0; i < String(text).length; i += 1) {
-    hash = (hash * 31 + String(text).charCodeAt(i)) % 0xffff;
-  }
-  return hash || 1;
+  return `#SERVICE ${serviceType}:0:1:${hexWord(sid)}:${hexWord(tsid)}:${hexWord(onid)}:0:0:0:0:${encodeE2Url(url)}:${cleanName}`;
 }
 
 /** A non-playable separator line: how a flat bouquet gets series/season headings. */

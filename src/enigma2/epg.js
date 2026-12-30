@@ -35,10 +35,20 @@ function asBouquetList(bouquet) {
   return bouquet ? [bouquet] : [];
 }
 
-/** A different bouquet with the same EPG identity would receive our plot too. */
-export function assertNoExternalEpgCollisions(items, bouquet, receiver) {
+/**
+ * Our items whose EPG identity another bouquet on the box also uses (with
+ * a different stream behind it): publishing events for them would put our
+ * plot on that other service. The push drops exactly these items and
+ * publishes the rest — never overwriting the other service, and never
+ * letting one collision freeze the whole EPG the way refusing the entire
+ * push used to (the box then kept an old bouquet/EPG pairing that its
+ * helper validator rejected for weeks). The same movie deliberately
+ * added to a second bouquet shares its EPG and is not a collision.
+ */
+export function externalEpgCollisions(items, bouquet, receiver) {
   const own = new Map(items.map((item) => [epgIdentity(item.ref), item]));
   const ours = new Set(asBouquetList(bouquet).flatMap((entry) => entry.fileNames || [entry.fileName]));
+  const colliding = new Map();
   const names = receiver.list();
   for (const name of names) {
     if (!/^userbouquet\.[A-Za-z0-9._-]+\.(?:tv|radio)$/.test(name) || ours.has(name)) continue;
@@ -52,13 +62,18 @@ export function assertNoExternalEpgCollisions(items, bouquet, receiver) {
       const externalUrl = line.slice(9).split(':')[10];
       const ownUrl = item.ref.split(':')[10];
       if (externalUrl && externalUrl === ownUrl) continue;
-      throw new Error(`EPG identity ${key} is also used by ${name}; refusing to replace another service's EPG`);
+      if (!colliding.has(key)) colliding.set(key, { ...item, externalBouquet: name });
     }
   }
+  return [...colliding.values()];
 }
 
-/** Use the actual generated service references, not a second approximation. */
-export function epgItems(entries, bouquet) {
+/**
+ * Use the actual generated service references, not a second approximation.
+ * `onDuplicate({ ref, key, title })` is called for every service dropped
+ * because an earlier service already carries its EPG identity.
+ */
+export function epgItems(entries, bouquet, { onDuplicate = null } = {}) {
   // The bouquets write series as show/season blocks, so their order is not
   // the playlist order: take the pairs they recorded, bouquet by bouquet.
   // Markers (1:64:…) are not services and get no EPG. Older callers hand in
@@ -84,10 +99,19 @@ export function epgItems(entries, bouquet) {
     pairs.push(...refs.map((ref, index) => [ref, selected[index]]));
   }
   const ids = new Set();
-  return pairs.map(([ref, entry]) => {
+  const items = [];
+  for (const [ref, entry] of pairs) {
     const key = epgIdentity(ref);
     if (!key) throw new Error('invalid bouquet service reference for EPG');
-    if (ids.has(key)) throw new Error(`duplicate bouquet EPG identity ${key}; EPG mapping cannot be safely published`);
+    if (ids.has(key)) {
+      // Two services, one EPG identity (the same URL written twice, or a
+      // hash coincidence): Enigma2's EPG cache can only hold one plot per
+      // identity, and publishing both would also make the receiver helper
+      // refuse the import. Keep the first, report the rest — one missing
+      // plot must never again freeze the EPG of the whole bouquet.
+      onDuplicate?.({ ref: cleanXml(ref), key, title: entry.title || 'Untitled' });
+      continue;
+    }
     ids.add(key);
     // The season status line (when the entry carries one) belongs in the EPG
     // title: it is what the operator reads for a series episode.
@@ -95,8 +119,9 @@ export function epgItems(entries, bouquet) {
       ? `${entry.title || 'Untitled'}${entry.year ? ` (${entry.year})` : ''} · ${entry.seriesStatus}`
       : `${entry.title || 'Untitled'}${entry.year ? ` (${entry.year})` : ''}`;
     const id = `vumovie-${crypto.createHash('sha256').update(ref).digest('hex').slice(0, 24)}`;
-    return { id, ref: cleanXml(ref), title: cleanXml(title), plot: cleanXml(entry.plot || '').trim().slice(0, 1500) || 'No plot available.' };
-  });
+    items.push({ id, ref: cleanXml(ref), title: cleanXml(title), plot: cleanXml(entry.plot || '').trim().slice(0, 1500) || 'No plot available.' });
+  }
+  return items;
 }
 
 /** VOD has no schedule: identical, bounded 6-hour slots, not playback time. */
@@ -137,9 +162,14 @@ function ftpFor(cfg, rootDir) {
  */
 export function pushPlaylistEpg(entries, bouquet, cfg, { transportFor = ftpFor, now = Date.now(), requestId = crypto.randomUUID() } = {}) {
   const list = asBouquetList(bouquet);
-  const items = epgItems(entries, list);
+  const duplicates = [];
+  let items = epgItems(entries, list, { onDuplicate: (dropped) => duplicates.push(dropped) });
   const receiver = transportFor(cfg, cfg.rootDir || '/etc/enigma2');
-  assertNoExternalEpgCollisions(items, list, receiver);
+  const external = externalEpgCollisions(items, list, receiver);
+  if (external.length) {
+    const externalKeys = new Set(external.map((item) => epgIdentity(item.ref)));
+    items = items.filter((item) => !externalKeys.has(epgIdentity(item.ref)));
+  }
   const epg = transportFor(cfg, EPG_DIR);
   // Fail before creating a plugin when EPGImport's directory is not accessible.
   epg.list();
@@ -158,8 +188,14 @@ export function pushPlaylistEpg(entries, bouquet, cfg, { transportFor = ftpFor, 
   epg.writeAtomic('vumovie.xml', buildXmltv(items, now));
   // Commit marker last: the helper must never import a partially published set.
   epg.writeAtomic('vumovie.request.json', JSON.stringify({ id: requestId, at: now }));
+  const skipped = [];
+  if (duplicates.length) skipped.push(`${duplicates.length} duplicate service(s) share an EPG identity with an earlier entry`);
+  if (external.length) skipped.push(`${external.length} entr${external.length === 1 ? 'y' : 'ies'} share an EPG identity with ${[...new Set(external.map((item) => item.externalBouquet))].join(', ')}`);
   return { state: 'queued', requestId, items: items.length, helperChanged: previous !== plugin,
-    message: previous !== plugin ? 'EPG files uploaded; restart the Enigma2 GUI once to load the helper. Import is queued.' : 'EPG files uploaded; import request queued on the receiver.' };
+    skippedDuplicates: duplicates.map((dropped) => dropped.title),
+    skippedExternalCollisions: external.map((item) => item.title),
+    message: (previous !== plugin ? 'EPG files uploaded; restart the Enigma2 GUI once to load the helper. Import is queued.' : 'EPG files uploaded; import request queued on the receiver.')
+      + (skipped.length ? ` Left out of the EPG (they keep the other service's plot untouched): ${skipped.join('; ')}.` : '') };
 }
 
 export function readPlaylistEpgStatus(cfg, requestId = '', { transportFor = ftpFor } = {}) {
