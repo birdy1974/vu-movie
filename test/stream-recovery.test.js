@@ -255,3 +255,137 @@ test('audioRepair swaps a working-but-silent stream only for a candidate that ha
   assert.equal(untouched.repaired, false);
   assert.equal(searches, 0);
 });
+
+test('a series episode is recovered through its SHOW, and resolved for its own episode', async () => {
+  // Field report (series "Trinity" from Redflix): a series stream is one
+  // episode, so its title is "Trinity S01E05". Every source catalogue lists
+  // shows, not episodes: recovery asked for the episode title and demanded a
+  // row whose canonical key equalled "trinity s01e05", matched nothing, and
+  // either left the dead upstream dead or gave up the audio repair with "no
+  // re-resolve found a version with audio". The query must be the show and
+  // the match must accept the show's row.
+  const stream = await store.createStream({
+    id: 'trinity-episode', token: 'stable-token-trinity', title: 'Trinity S01E05', year: 2025, kind: 'series',
+    sourceId: 'redflix', season: 1, episode: 5,
+    candidate: { url: 'https://dead.example/trinity-s01e05.m3u8', sourceId: 'redflix', kind: 'hls', headers: {} },
+  });
+  const queried = [];
+  const requested = [];
+  const freshUrl = 'https://cdn.example/trinity-s01e05-fresh.m3u8';
+  const outcome = await recovery.ensureStreamReady(stream, {
+    forceCheck: true, reason: 'test',
+    prober: proberForFreshUrl(freshUrl),
+    searchSource: async (source, query) => {
+      queried.push(query);
+      assert.equal(source.id, 'redflix');
+      // The source knows the SHOW; its row carries the show's first-air year.
+      return [{ title: 'Trinity', year: 2018, kind: 'series', sourceId: 'redflix', url: 'https://redflix.club/play?id=5687&type=tv' }];
+    },
+    searchAll: async () => { throw new Error('fallback provider search should not run'); },
+    resolveTarget: async (request) => {
+      requested.push(request);
+      return { candidates: [{ url: freshUrl, sourceId: 'redflix', kind: 'hls', headers: { Referer: request.url } }] };
+    },
+  });
+
+  assert.deepEqual(queried, ['Trinity'], 'the provider is asked for the show, not the episode title');
+  assert.equal(requested.length, 1);
+  assert.equal(requested[0].title, 'Trinity', 'resolveTarget sees the show title too (its MovieBox fallback matches by title)');
+  assert.equal(requested[0].kind, 'series');
+  assert.equal(requested[0].season, 1, 'the episode being repaired is the one resolved');
+  assert.equal(requested[0].episode, 5);
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.repaired, true);
+  assert.equal(outcome.stream.upstream.url, freshUrl);
+  assert.equal(outcome.stream.token, stream.token, 'the public stream token stays stable');
+  assert.equal(outcome.stream.upstream.season, 1, 'the episode grouping survives the refresh');
+  assert.equal(outcome.stream.upstream.episode, 5);
+});
+
+test('the audio repair of a silent series episode reaches a source with sound', async () => {
+  // The same gap on the silent path: the manual playlist check re-resolves a
+  // working-but-silent stream and only adopts a candidate whose probe has
+  // audio (streams/recovery.js). For a series episode that search never
+  // matched anything, so the "no audio found" tag could never be cleared.
+  const silentProbe = { ...probe, audio: [] };
+  const stream = await store.createStream({
+    id: 'trinity-silent', token: 'stable-token-trinity-silent', title: 'Trinity S01E05', year: 2025, kind: 'series',
+    sourceId: 'redflix', season: 1, episode: 5,
+    candidate: { url: 'https://cdn.example/trinity/variant.m3u8', sourceId: 'redflix', kind: 'hls', probe: silentProbe, headers: {} },
+  });
+  const masterUrl = 'https://cdn.example/trinity/master.m3u8';
+  const outcome = await recovery.ensureStreamReady(stream, {
+    reason: 'manual-playlist-check', autoRepair: true, audioRepair: true,
+    initialCheck: {
+      streamId: stream.id, title: stream.title, sourceId: 'redflix', enabled: true,
+      state: 'working', ok: true, error: null, probeMs: 10, audioMissing: true,
+      probe: { container: 'hls', durationSec: 2096, video: { codec: 'h264', width: 1920, height: 1080 }, audio: [], subtitleTracks: 0 },
+      variants: 0,
+    },
+    searchSource: async (source, query) => {
+      assert.equal(query, 'Trinity');
+      return [{ title: 'Trinity', year: 2018, kind: 'series', sourceId: 'redflix', url: 'https://redflix.club/play?id=5687&type=tv' }];
+    },
+    searchAll: async () => ({ results: [] }),
+    resolveTarget: async () => ({ candidates: [{ url: masterUrl, sourceId: 'redflix', kind: 'hls', headers: {} }] }),
+    prober: async (candidates) => candidates.map((candidate) => (candidate.url === masterUrl
+      ? { ...candidate, ok: true, probe, probeMs: 25 }
+      : { ...candidate, ok: true, probe: silentProbe, probeMs: 25 })),
+  });
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.repaired, true, 'the silent episode was re-resolved and repaired');
+  assert.equal(outcome.result.audioMissing, false);
+  assert.equal(outcome.stream.upstream.url, masterUrl, 'the master that carries the sound became the upstream');
+});
+
+test('a series episode record without stored S/E still resolves the episode in its title', async () => {
+  // Older records (and streams added before the picker kept season/episode)
+  // carry the episode only as "Trinity S01E05". Recovery used to pass 0/0, so
+  // the fresh resolve returned a different episode's stream.
+  const stream = await store.createStream({
+    id: 'trinity-no-se', token: 'stable-token-trinity-no-se', title: 'Trinity S01E05', year: 2025, kind: 'series',
+    sourceId: 'redflix',
+    candidate: { url: 'https://dead.example/trinity-old.m3u8', sourceId: 'redflix', kind: 'hls', headers: {} },
+  });
+  assert.equal(stream.upstream.season, null);
+  let asked = null;
+  const freshUrl = 'https://cdn.example/trinity-s01e05-old-fresh.m3u8';
+  const outcome = await recovery.ensureStreamReady(stream, {
+    forceCheck: true, reason: 'test',
+    prober: proberForFreshUrl(freshUrl),
+    searchSource: async () => [{ title: 'Trinity', year: 2018, kind: 'series', sourceId: 'redflix', url: 'https://redflix.club/play?id=5687&type=tv' }],
+    searchAll: async () => ({ results: [] }),
+    resolveTarget: async (request) => {
+      asked = request;
+      return { candidates: [{ url: freshUrl, sourceId: 'redflix', kind: 'hls', headers: {} }] };
+    },
+  });
+  assert.equal(outcome.repaired, true);
+  assert.equal(asked.title, 'Trinity');
+  assert.equal(asked.season, 1, 'the S/E parsed from the title is what the resolve asks for');
+  assert.equal(asked.episode, 5);
+  assert.equal(outcome.stream.upstream.season, 1, 'and it is stored on the refreshed record');
+  assert.equal(outcome.stream.upstream.episode, 5);
+});
+
+test('a source that lists episodes by name matches the series episode too', async () => {
+  // Some sources put the episode code in the row title; accepting only the
+  // show's key would skip that row even though it is the same episode.
+  const stream = await store.createStream({
+    id: 'trinity-episode-row', token: 'stable-token-trinity-row', title: 'Trinity S01E05', year: 2025, kind: 'series',
+    sourceId: 'redflix', season: 1, episode: 5,
+    candidate: { url: 'https://dead.example/trinity-row.m3u8', sourceId: 'redflix', kind: 'hls', headers: {} },
+  });
+  const freshUrl = 'https://cdn.example/trinity-row-fresh.m3u8';
+  let resolved = 0;
+  const outcome = await recovery.ensureStreamReady(stream, {
+    forceCheck: true, reason: 'test',
+    prober: proberForFreshUrl(freshUrl),
+    searchSource: async () => [{ title: 'Trinity S01E05', year: 2025, kind: 'series', sourceId: 'redflix', url: 'https://redflix.club/play?id=5687&type=tv&s=1&e=5' }],
+    searchAll: async () => ({ results: [] }),
+    resolveTarget: async () => { resolved += 1; return { candidates: [{ url: freshUrl, sourceId: 'redflix', kind: 'hls', headers: {} }] }; },
+  });
+  assert.equal(resolved, 1);
+  assert.equal(outcome.repaired, true);
+  assert.equal(outcome.stream.upstream.url, freshUrl);
+});

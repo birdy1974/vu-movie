@@ -158,3 +158,66 @@ test('a sniffed video-only variant next to its master is repointed at the master
   assert.ok(variant.probe.audio.length, 'and its probe carries the merged audio');
   assert.equal(variant.audios.length, 1);
 });
+
+test('a stored silent variant is reported audioMissing and the audio repair hands it the master', async () => {
+  // The field report verbatim: the Playlist check tag
+  //   "working 1920×1080 h264 · 34m 56s · no audio found"
+  // for a series episode whose source stream has sound. The stored upstream is
+  // the bare video variant (picked before separate-audio masters were kept),
+  // so the check probe is honestly video-without-audio; the manual check's
+  // audio repair is what has to re-resolve it — and for a series episode that
+  // re-resolve used to search for "Show S01E05" and match nothing.
+  const recovery = await import('../src/streams/recovery.js');
+  const { checkStreams } = await import('../src/playlist/check.js');
+  const stream = await store.createStream({
+    id: 'trinity-s01e05', token: 'stable-token-trinity-s01e05',
+    title: 'Trinity S01E05', year: 2025, kind: 'series', sourceId: 'redflix',
+    season: 1, episode: 5,
+    candidate: {
+      url: V720, sourceId: 'redflix', kind: 'hls', headers: {}, quality: '720p', height: 720,
+    },
+  });
+
+  // The check on its own: picture, no sound, flagged for the UI's tag.
+  const { results } = await checkStreams(
+    [{ streamId: stream.id, title: stream.title, sourceId: 'redflix', url: V720, headers: {}, kind: 'hls' }],
+    { concurrency: 1 },
+  );
+  assert.equal(results[0].state, 'working');
+  assert.equal(results[0].audioMissing, true, 'a bare variant media playlist probes silent');
+  assert.equal(results[0].probe.audio.length, 0);
+
+  // The manual check with the audio repair: the source is asked for the SHOW
+  // (no catalogue lists "Trinity S01E05"), the episode is resolved, and the
+  // master with its audio rendition becomes the upstream.
+  const asked = [];
+  const outcome = await recovery.ensureStreamReady(stream, {
+    reason: 'manual-playlist-check', autoRepair: true, audioRepair: true,
+    initialCheck: results[0],
+    searchSource: async (source, query) => {
+      asked.push(query);
+      return [{ title: 'Trinity', year: 2018, kind: 'series', sourceId: 'redflix', url: 'https://redflix.club/play?id=5687&type=tv' }];
+    },
+    searchAll: async () => ({ results: [] }),
+    resolveTarget: async (request) => {
+      assert.equal(request.season, 1, 'the episode in the record is the one resolved');
+      assert.equal(request.episode, 5);
+      return { candidates: [{ url: MASTER, sourceId: 'redflix', kind: 'hls', headers: {} }] };
+    },
+  });
+  assert.deepEqual(asked, ['Trinity'], 'the provider is searched for the show');
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.repaired, true, 'the silent episode was repaired');
+  assert.equal(outcome.result.audioMissing, false, 'the tag no longer says "no audio found"');
+  assert.equal(outcome.stream.upstream.url, MASTER, 'the master (with its audio rendition) is the upstream');
+  assert.equal(outcome.stream.token, stream.token, 'the public stream token stays stable');
+
+  // And the repaired upstream re-checks with sound.
+  const again = await checkStreams(
+    [{ streamId: outcome.stream.id, title: outcome.stream.title, sourceId: 'redflix', url: outcome.stream.upstream.url, headers: {}, kind: 'hls' }],
+    { concurrency: 1 },
+  );
+  assert.equal(again.results[0].state, 'working');
+  assert.equal(again.results[0].audioMissing, false);
+  assert.ok(again.results[0].probe.audio.length > 0, 'the probe hears the rendition');
+});
