@@ -29,10 +29,7 @@ export function serialPlaylistPush(operation) {
   return current;
 }
 
-/** Whether an entry is a series episode (the series bouquet carries those). */
-function isSeriesEntry(entry) {
-  return Boolean(entry.series || entry.season);
-}
+const { isSeriesEntry } = enigma2;
 
 /** The bouquet entries of the enabled playlist items, with the relay URL the box uses. */
 export async function bouquetEntries(baseUrl) {

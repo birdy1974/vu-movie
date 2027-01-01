@@ -29,6 +29,7 @@ import { getConfig } from '../core/config.js';
 import { log, errorText } from '../core/log.js';
 import * as tmdb from './tmdb.js';
 import * as omdb from './omdb.js';
+import { showTitle, kindOf } from '../playlist/history.js';
 
 const PLOT_TTL_SECONDS = 30 * 86400;
 const MISS_TTL_SECONDS = 86400;
@@ -41,19 +42,25 @@ function hash(parts) {
   return crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 }
 
-function kindOf(value) {
-  return value === 'series' || value === 'tv' ? 'series' : 'movie';
-}
-
 /** The normalised lookup query of a stream record or bouquet entry. */
 export function plotQuery(source = {}) {
   const meta = source.payload?.meta || {};
+  const kind = kindOf(source.kind || source.type);
+  const season = Number(source.season ?? source.upstream?.season) || 0;
+  const episode = Number(source.episode ?? source.upstream?.episode) || 0;
+  const title = String(source.title || '').trim();
+  // An episode's title ("The Wire S01E01") never matches a TMDB/OMDB show
+  // title: look up the show, then ask for that season's episode overview.
+  // Without both numbers, fall back to the show-level plot lookup.
+  const isEpisode = kind === 'series' && season > 0 && episode > 0;
   return {
-    title: String(source.title || '').trim(),
+    title: isEpisode ? showTitle(title) : title,
     year: Number(source.year) || null,
-    kind: kindOf(source.kind),
+    kind,
     imdbId: source.imdbId || meta.imdbId || null,
     tmdbId: source.tmdbId || meta.tmdbId || null,
+    season: isEpisode ? season : null,
+    episode: isEpisode ? episode : null,
   };
 }
 
@@ -62,13 +69,16 @@ export function plotQuery(source = {}) {
  * of how a scraper spelled it; the title key is what the details view and the
  * add path share when no id is known. The language is part of every key so a
  * changed Settings → Metadata language does not serve old-language plots.
+ * Episodes get their own namespace: episode 1's overview must never overwrite
+ * episode 2's or the show's overview in the shared cache.
  */
 export function plotCacheKeys(query) {
   const q = plotQuery(query);
   const keys = [];
-  if (q.tmdbId) keys.push(`plot:v2:tmdb:${hash([kindOf(q.kind), String(q.tmdbId), language()])}`);
-  if (q.imdbId) keys.push(`plot:v2:imdb:${hash([String(q.imdbId), language()])}`);
-  if (q.title) keys.push(`plot:v2:title:${hash([q.title.toLowerCase(), q.year, q.kind, language()])}`);
+  const suffix = q.season && q.episode ? `:ep${q.season}x${q.episode}` : '';
+  if (q.tmdbId) keys.push(`plot:v2:tmdb:${hash([kindOf(q.kind), String(q.tmdbId), language()])}${suffix}`);
+  if (q.imdbId) keys.push(`plot:v2:imdb:${hash([String(q.imdbId), language()])}${suffix}`);
+  if (q.title) keys.push(`plot:v2:title:${hash([q.title.toLowerCase(), q.year, q.kind, language()])}${suffix}`);
   return keys;
 }
 
@@ -141,9 +151,50 @@ export function providersConfigured() {
   return tmdb.isConfigured() || omdb.isConfigured();
 }
 
+/** One `/tv/{id}/season/{n}` call serves every episode of that season in a push. */
+const seasonEpisodeCache = new Map();
+const SEASON_TTL_MS = 6 * 3600 * 1000;
+
+async function seasonEpisodes(tmdbId, season, signal) {
+  const key = `${tmdbId}:${season}:${language()}`;
+  const hit = seasonEpisodeCache.get(key);
+  if (hit && Date.now() - hit.at < SEASON_TTL_MS) return hit.episodes;
+  const episodes = await tmdb.getSeasonEpisodes(tmdbId, season, signal);
+  if (seasonEpisodeCache.size > 200) seasonEpisodeCache.clear();
+  seasonEpisodeCache.set(key, { at: Date.now(), episodes });
+  return episodes;
+}
+
+/** Resolve the show's TMDB id and return the overview of one specific episode. */
+async function lookupEpisodePlot(entry, signal) {
+  let tmdbId = entry.tmdbId ? Number(entry.tmdbId) : null;
+  if (!tmdbId) {
+    const show = await tmdb.searchTMDB({ ...entry, type: 'series', signal });
+    const hit = (show.results || []).find((candidate) => matchesTitle(entry, candidate));
+    if (!hit) return null;
+    tmdbId = hit.tmdbId;
+  }
+  const rows = await seasonEpisodes(tmdbId, Number(entry.season), signal);
+  const row = rows.find((item) => Number(item.episode) === Number(entry.episode));
+  const plot = cleanPlot(row?.overview);
+  if (!plot) return null;
+  return { plot, tmdbId, imdbId: entry.imdbId || null, source: 'tmdb-episode' };
+}
+
 /** TMDB first, OMDB second; returns `{ plot, imdbId, tmdbId, source }` or null. */
 export async function lookupPlot(entry, signal) {
+  const isEpisode = Number(entry.season) > 0 && Number(entry.episode) > 0
+    && kindOf(entry.kind || entry.type) === 'series';
   const query = { title: entry.title, year: entry.year, type: entry.kind, imdbId: entry.imdbId, tmdbId: entry.tmdbId, signal };
+  // Try the episode-specific overview first (TMDB /tv/{id}/season/{n},
+  // OMDB Season/Episode). If neither provider has one, fall through to the
+  // show's overview so the EPG is never blank for a known show.
+  if (isEpisode && tmdb.isConfigured()) {
+    try {
+      const found = await lookupEpisodePlot(entry, signal);
+      if (found) return found;
+    } catch (error) { if (signal?.aborted) throw error; }
+  }
   if (tmdb.isConfigured()) {
     try {
       const results = await tmdb.searchTMDB(query);
@@ -152,8 +203,26 @@ export async function lookupPlot(entry, signal) {
     } catch (error) { if (signal?.aborted) throw error; }
   }
   if (omdb.isConfigured() && !signal?.aborted) {
+    if (isEpisode) {
+      try {
+        const result = await omdb.searchOMDB({ ...query, season: entry.season, episode: entry.episode });
+        const sameEpisode = !result.season || !result.episode
+          || (Number(result.season) === Number(entry.season) && Number(result.episode) === Number(entry.episode));
+        if (sameEpisode && cleanPlot(result.plot)) {
+          return {
+            plot: cleanPlot(result.plot),
+            // OMDB returns the *episode's* IMDb id for an S/E query, not the show's.
+            imdbId: entry.imdbId || null,
+            tmdbId: null,
+            source: 'omdb-episode',
+          };
+        }
+      } catch (error) { if (signal?.aborted) throw error; }
+    }
     const result = await omdb.searchOMDB(query);
-    if (matchesTitle(entry, result) && cleanPlot(result.plot)) return { plot: cleanPlot(result.plot), imdbId: result.imdbId || null, tmdbId: null, source: 'omdb' };
+    if (matchesTitle(entry, result) && cleanPlot(result.plot)) {
+      return { plot: cleanPlot(result.plot), imdbId: result.imdbId || null, tmdbId: null, source: 'omdb' };
+    }
   }
   return null;
 }

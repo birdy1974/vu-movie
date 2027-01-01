@@ -3,11 +3,18 @@
  *
  * Every `scraper.sourceCheckIntervalMinutes` (Settings → Scraper, default
  * 15 min) **every** source — enabled or disabled, MovieBox included — is
- * searched once with a query every catalogue answers. The result decides:
- * results → the source is enabled (a disabled one is switched back on in
- * config); no results → the source is disabled (an enabled one leaves
- * Search until a later check revives it). Sources in circuit-breaker
- * cooldown are the only ones skipped by a sweep.
+ * tested once with a query every catalogue answers. The verdict is NOT "does
+ * the search list come back": a site can answer its search page (or a JSON
+ * catalogue API) and still hand out nothing playable — dead embeds, a player
+ * that no longer loads, every mirror 403. So a source counts as good only
+ * when a search result actually resolves to a candidate stream that passes
+ * the probe (ffprobe sees video, for HLS after expanding the master). See
+ * `verifySource` in registry.js for the exact criteria.
+ *
+ * A verified stream → the source is enabled (a disabled one is switched back
+ * on in config); no playable stream → the source is disabled (an enabled one
+ * leaves Search until a later check proves it again). Sources in
+ * circuit-breaker cooldown are the only ones skipped by a sweep.
  *
  * The exclusion itself lives in the registry's health bookkeeping
  * (`autoDisabled`); `searchAll` skips such sources and reports why. A search
@@ -21,8 +28,12 @@ import * as registry from './registry.js';
 
 /** One-word query every film catalogue has results for. */
 export const SOURCE_CHECK_QUERY = 'the';
-/** A single probe may take this long before it counts as failed. */
-export const SOURCE_CHECK_TIMEOUT_MS = 60_000;
+/**
+ * A single source test may take this long before it counts as failed. It
+ * covers the search, opening the first result and probing its candidates
+ * (the browser layer alone can take 20 s on a slow site).
+ */
+export const SOURCE_CHECK_TIMEOUT_MS = 120_000;
 const MIN_INTERVAL_MS = 60_000;
 
 let timer = null;
@@ -42,28 +53,30 @@ export function settings() {
   };
 }
 
-/** Probe one source; "ok" means the search came back with at least one result. */
+/**
+ * Test one source. "ok" means the source handed out a playable stream — a
+ * search result that resolved to a candidate which passed the probe — not
+ * merely that its search page answered (`registry.verifySource`).
+ */
 async function probeOne(sourceId) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), SOURCE_CHECK_TIMEOUT_MS);
   timeout.unref?.();
   try {
-    if (sourceId === 'moviebox') {
-      const outcome = await registry.probeMovieBox(SOURCE_CHECK_QUERY, { signal: controller.signal });
-      return { ok: outcome.results > 0, results: outcome.results, error: outcome.error };
-    }
-    const source = registry.getSource(sourceId);
-    if (!source) return { ok: false, results: 0, error: 'unknown source' };
-    const outcome = await registry.searchSource(source, SOURCE_CHECK_QUERY, {
-      signal: controller.signal, detailed: true,
-    });
-    return { ok: outcome.results.length > 0, results: outcome.results.length, error: outcome.error };
+    const outcome = await registry.verifySource(sourceId, SOURCE_CHECK_QUERY, { signal: controller.signal });
+    return {
+      ok: outcome.ok === true,
+      results: outcome.results || 0,
+      candidates: outcome.candidates || 0,
+      playable: outcome.playable || 0,
+      error: outcome.error || null,
+    };
   } catch (err) {
-    // searchSource rethrows aborts without noting health — record the
+    // verifySource rethrows aborts without noting health — record the
     // timeout here so the dashboard shows the failure either way.
     if (err?.name === 'AbortError') {
       registry.noteSourceError(sourceId, 'source check timed out');
-      return { ok: false, results: 0, error: 'source check timed out' };
+      return { ok: false, results: 0, candidates: 0, playable: 0, error: 'source check timed out' };
     }
     throw err;
   } finally {
@@ -73,25 +86,31 @@ async function probeOne(sourceId) {
 
 /**
  * Run one sweep over every source (enabled or disabled, plus MovieBox), or
- * probe a single source when `sourceId` is given. Results enable, no
- * results disable. Sources in circuit-breaker cooldown are left alone
- * during a sweep — probing them would defeat the breaker.
+ * probe a single source when `sourceId` is given. A playable stream enables,
+ * no playable stream disables. Sources in circuit-breaker cooldown are left
+ * alone during a sweep — probing them would defeat the breaker.
  */
-export async function checkNow({ sourceId = null } = {}) {
+export async function checkNow({ sourceId = null, sourceIds = null } = {}) {
   if (running) return { skipped: true, reason: 'a source check is already running' };
   running = true;
   const startedAt = Date.now();
   const result = {
     checked: [], disabled: [], reenabled: [], coolingDown: [], failed: [],
-    durationMs: 0,
+    details: {}, durationMs: 0,
   };
   try {
-    const manual = Boolean(sourceId);
+    // An explicit id (or list of ids) is a manual test: only those sources,
+    // and a circuit-breaker cooldown does not stop it (the operator asked).
+    const listed = Array.isArray(sourceIds) ? sourceIds.map((id) => String(id || '').trim()).filter(Boolean) : [];
+    const manual = Boolean(sourceId) || listed.length > 0;
     let targets;
-    // Enablement as the sweep found it: a result enables (below), no result
-    // disables. Disabled sources are probed too — that is how they come back.
+    // Enablement as the sweep found it: a playable stream enables (below), no
+    // playable stream disables. Disabled sources are probed too — that is how
+    // they come back.
     const enabledBefore = new Set();
-    if (manual) {
+    if (listed.length) {
+      targets = [...new Set(listed)];
+    } else if (sourceId) {
       targets = [sourceId];
     } else if (targetsOverride) {
       targets = [...targetsOverride];
@@ -118,6 +137,7 @@ export async function checkNow({ sourceId = null } = {}) {
         registry.noteSourceError(id, outcome.error);
       }
       result.checked.push(id);
+      result.details[id] = outcome;
       if (outcome.ok) {
         // noteHealth already cleared any exclusion; a config-disabled
         // source additionally gets switched back on in config (batched
@@ -125,16 +145,16 @@ export async function checkNow({ sourceId = null } = {}) {
         if (wasDisabled) toEnable.push(id);
         if (wasAutoDisabled || wasDisabled) {
           result.reenabled.push(id);
-          log.info('scraper', `source check: ${id} answers again (${outcome.results} results) — back in Search`);
+          log.info('scraper', `source check: ${id} delivered a playable stream again (${outcome.playable || 0} of ${outcome.candidates || 0} candidate(s)) — back in Search`);
         }
       } else {
-        result.failed.push({ sourceId: id, error: outcome.error || 'no results' });
+        result.failed.push({ sourceId: id, error: outcome.error || 'no playable stream' });
         if (wasDisabled) {
-          log.warn('scraper', `source check: ${id} still gives no results — stays disabled`, { error: outcome.error || undefined });
+          log.warn('scraper', `source check: ${id} still delivers no playable stream — stays disabled`, { error: outcome.error || undefined });
         } else {
           registry.setSourceAutoDisabled(id, true);
           if (!wasAutoDisabled) result.disabled.push(id);
-          log.warn('scraper', `source check: ${id} gave no results — out of Search until it answers again`, { error: outcome.error || undefined });
+          log.warn('scraper', `source check: ${id} delivered no playable stream — out of Search until it does`, { error: outcome.error || undefined });
         }
       }
     };

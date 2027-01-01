@@ -430,6 +430,140 @@ export async function probeMovieBox(query, { signal = null } = {}) {
   }
 }
 
+/**
+ * How many search results a source test is willing to open (and how many of
+ * their candidates are probed). A source that returns rows but no playable
+ * stream from its first few results is judged by that sample, not by walking
+ * its whole catalogue.
+ */
+export const SOURCE_VERIFY_RESULTS = 3;
+export const SOURCE_VERIFY_CANDIDATES = 3;
+
+/** Test seam: swap the resolver/prober so a source test needs no browser or
+ * ffprobe (the source-check tests drive the real criteria with stubs). */
+let verifyDeps = null;
+export function _setVerifyDepsForTest(deps) {
+  verifyDeps = deps || null;
+}
+
+/** Resolve one search result for a source and probe its candidates. */
+async function verifyOneResult(source, result, signal, resolve, prober) {
+  const resolved = await resolve({
+    url: result.url,
+    sourceId: source.id,
+    title: result.title || null,
+    year: result.year || null,
+    kind: result.kind || null,
+    useBrowser: true,
+    signal,
+  });
+  // Only streams this source itself handed out count. resolveTarget also
+  // consults MovieBox by title and the external extractor as fallbacks —
+  // those would make a dead site look healthy.
+  const own = (resolved?.candidates || []).filter((candidate) => candidate?.url
+    && String(candidate.sourceId || '') === String(source.id));
+  const candidates = own.slice(0, SOURCE_VERIFY_CANDIDATES);
+  if (!candidates.length) return { candidates: 0, playable: 0, error: resolved?.error || 'result produced no stream from this source' };
+  const probed = await prober(candidates, { limit: SOURCE_VERIFY_CANDIDATES, concurrency: 2, signal });
+  const playable = (probed || []).filter((candidate) => candidate.ok === true && candidate.unverified !== true);
+  return {
+    candidates: candidates.length,
+    playable: playable.length,
+    error: playable.length ? null : ((probed || [])[0]?.error || 'no candidate passed the probe'),
+  };
+}
+
+/**
+ * Test whether a source hands out an actual playable stream.
+ *
+ * Search rows alone are not proof: a site can answer its search page (or a
+ * JSON catalogue API) and still produce nothing playable — dead embeds, a
+ * player that no longer loads, every mirror 403. The criteria here is the
+ * same one a search uses before offering a candidate: a result resolves to a
+ * stream, and ffprobe finds video in it (HLS masters expanded first).
+ *
+ * @returns {{ok:boolean, results:number, candidates:number, playable:number, error:string|null}}
+ */
+export async function verifySource(sourceId, query = 'the', { signal = null } = {}) {
+  const resolve = verifyDeps?.resolve || resolveTarget;
+  const prober = verifyDeps?.prober || probeCandidates;
+  if (sourceId === 'moviebox') {
+    let rows;
+    try {
+      rows = await moviebox.search(query, { perPage: 5, signal });
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      const message = errorText(err);
+      noteHealth('moviebox', false, message);
+      patchHealth('moviebox', { skipNextSearch: true });
+      return { ok: false, results: 0, candidates: 0, playable: 0, error: message };
+    }
+    if (!rows.length) {
+      noteHealth('moviebox', false, 'no results');
+      patchHealth('moviebox', { skipNextSearch: false });
+      return { ok: false, results: 0, candidates: 0, playable: 0, error: 'search returned no results' };
+    }
+    let candidates = 0;
+    let lastError = null;
+    for (const row of rows.slice(0, SOURCE_VERIFY_RESULTS)) {
+      if (signal?.aborted) throw Object.assign(new Error('source test aborted'), { name: 'AbortError' });
+      try {
+        const picked = verifyDeps?.movieboxStreams
+          ? await verifyDeps.movieboxStreams(row.title, { year: row.year || null, kind: row.kind || null, signal })
+          : await moviebox.findStreamsByTitle(row.title, {
+            year: row.year || null, kind: row.kind || null, signal,
+          });
+        const list = (picked?.candidates || []).slice(0, SOURCE_VERIFY_CANDIDATES);
+        candidates += list.length;
+        if (!list.length) { lastError = 'no candidates for the matched title'; continue; }
+        const probed = await prober(list, { limit: SOURCE_VERIFY_CANDIDATES, concurrency: 2, signal });
+        const playable = probed.filter((candidate) => candidate.ok === true && candidate.unverified !== true).length;
+        if (playable > 0) {
+          noteHealth('moviebox', true, `${playable} of ${candidates} candidate(s) playable`);
+          return { ok: true, results: rows.length, candidates, playable, error: null };
+        }
+        lastError = probed[0]?.error || 'no candidate passed the probe';
+      } catch (err) {
+        if (err?.name === 'AbortError') throw err;
+        lastError = errorText(err);
+      }
+    }
+    noteHealth('moviebox', false, lastError || 'no playable stream');
+    patchHealth('moviebox', { skipNextSearch: false });
+    return { ok: false, results: rows.length, candidates, playable: 0, error: lastError || 'no playable stream' };
+  }
+
+  const source = getSource(sourceId);
+  if (!source) return { ok: false, results: 0, candidates: 0, playable: 0, error: 'unknown source' };
+  const outcome = await searchSource(source, query, { signal, detailed: true });
+  if (signal?.aborted) throw Object.assign(new Error('source test aborted'), { name: 'AbortError' });
+  if (!outcome.results.length) {
+    // searchSource already noted health (no rows = failure) and cleared the
+    // one-search skip; report the search-level reason.
+    return { ok: false, results: 0, candidates: 0, playable: 0, error: outcome.error || 'search returned no results' };
+  }
+  let candidates = 0;
+  let lastError = null;
+  for (const result of outcome.results.slice(0, SOURCE_VERIFY_RESULTS)) {
+    if (signal?.aborted) throw Object.assign(new Error('source test aborted'), { name: 'AbortError' });
+    try {
+      const attempt = await verifyOneResult(source, result, signal, resolve, prober);
+      candidates += attempt.candidates;
+      if (attempt.playable > 0) {
+        noteHealth(source.id, true, `${attempt.playable} of ${candidates} candidate(s) playable`);
+        return { ok: true, results: outcome.results.length, candidates, playable: attempt.playable, error: null };
+      }
+      lastError = attempt.error;
+    } catch (err) {
+      if (err?.name === 'AbortError') throw err;
+      lastError = errorText(err);
+    }
+  }
+  noteHealth(source.id, false, lastError || 'search returned results but no playable stream');
+  patchHealth(source.id, { skipNextSearch: false });
+  return { ok: false, results: outcome.results.length, candidates, playable: 0, error: lastError || 'no playable stream' };
+}
+
 function posterTitleKey(value) {
   return String(value || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
     .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
@@ -627,7 +761,7 @@ export async function searchAll(query, {
       // The one-search skip is spent by sitting this search out; the
       // source-check exclusion lasts until a probe succeeds again.
       if (!auto && h.skipNextSearch) patchHealth(source.id, { skipNextSearch: false });
-      const why = auto ? 'the periodic source check found no results' : 'it errored on the previous search';
+      const why = auto ? 'the periodic source check found no playable stream' : 'it errored on the previous search';
       const skipped = { sourceId: source.id, sourceName: source.name, error: `${source.name} skipped: ${why} (${h.message || 'no details'})`, skipped: true, excluded: true };
       providerErrors.push(skipped);
       report(source.id, source.name, [], skipped);
@@ -665,7 +799,7 @@ export async function searchAll(query, {
       const h = healthOf('moviebox');
       const auto = Boolean(h.autoDisabled);
       if (!auto && h.skipNextSearch) patchHealth('moviebox', { skipNextSearch: false });
-      const why = auto ? 'the periodic source check found no results' : 'it errored on the previous search';
+      const why = auto ? 'the periodic source check found no playable stream' : 'it errored on the previous search';
       const skipped = { sourceId: 'moviebox', sourceName: 'MovieBox', error: `MovieBox skipped: ${why} (${h.message || 'no details'})`, skipped: true, excluded: true };
       providerErrors.push(skipped);
       report('moviebox', 'MovieBox', [], skipped);
