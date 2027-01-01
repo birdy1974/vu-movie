@@ -611,7 +611,9 @@ page instead of from guesswork.
   ```
 
   Episodes are written **oldest first** — S01E01 on top, seasons in season
-  order.
+  order. Classification follows the stream's kind: even a series entry whose
+  season/episode number could not be parsed goes to `vu-series (TV)`, never to
+  the root of `vu-movie (TV)`.
 
   Every show + season gets its own file `subbouquet.<series-name>.<show>-sNN.tv` (`subbouquet.`, not `userbouquet.`: Enigma2 promotes every `userbouquet.*` file missing from `bouquets.tv` to the top-level bouquet list on reload, which put season folders at the root; `subbouquet.*` is its nesting convention and is left alone)
   (`#NAME Trinity S01`, episodes `Trinity S01E01` in episode order), and the
@@ -627,7 +629,10 @@ page instead of from guesswork.
   and every series entry carries its **season status** — `Season 1 · complete
   · 10 episodes · 2 seasons · series continues` — in the EPG title and the
   bouquet description (see the series schedule for where the
-  continues/ended fact comes from).
+  continues/ended fact comes from). Each episode's EPG description is its
+  **own** overview from TMDB (`/tv/{id}/season/{n}`, one season lookup shared
+  by all its episodes) or OMDB (`Season`/`Episode`), cached per episode —
+  falling back to the show's overview when the provider has no episode text.
 * **Push automatically on playlist changes** (Settings → Enigma2,
   `ENIGMA2_AUTO_PUSH=true`, off by default): every change to the playlist —
   a title added or removed, the order changed, an item enabled or disabled,
@@ -1064,7 +1069,7 @@ The ones that matter most on a DS918+:
 | `DEFAULT_FPS` | `25` | fixed output rate for the requested live-transcode profile |
 | `VAAPI_DEVICE` | `/dev/dri/renderD128` | passed through by `docker-compose.yml` |
 | `BROWSER_CONCURRENCY` | `1` | one headless Chromium is ~300 MB |
-| `SOURCE_CHECK_INTERVAL_MINUTES` | `15` | every N minutes **every** source — disabled ones included — is searched once: results enable it, no results disable it until a later check finds results again (a source that errors during a normal search also sits out the next one). `0` turns the periodic check off. Also in Settings → Scraper |
+| `SOURCE_CHECK_INTERVAL_MINUTES` | `15` | every N minutes **every** source — disabled ones included — is tested once: it passes only when it hands out a **playable stream** (one of its search results resolves to a candidate that ffprobe finds video in), not merely when its search page answers. A pass enables it, a miss disables it until a later test gets a playable stream (a source that errors during a normal search also sits out the next one). `0` turns the periodic check off. The Search tab's **🧪 Test now** button runs the same test on the sources you ticked. Also in Settings → Scraper |
 | `SEARCH_WAIT_MS` | `12000` | how long a search page may take to render its result cards (recipes can override it per source with `search.waitMs`); the search stops as soon as the cards stop growing |
 | `DB_SLOW_QUERY_MS` | `1500` | warns when one query is slower; the first read after a start is cold-disk I/O, not a database fault |
 | `ENIGMA2_HOST` | — | your Duo2, e.g. `192.168.1.50` |

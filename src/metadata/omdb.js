@@ -13,10 +13,11 @@ function apiKey() {
   return cfg.metadata?.omdbApiKey || process.env.OMDB_API_KEY || '';
 }
 
-export async function searchOMDB({ title, year, type = 'movie', imdbId = null, signal = undefined } = {}) {
+export async function searchOMDB({ title, year, type = 'movie', imdbId = null, season = null, episode = null, signal = undefined } = {}) {
   const key = apiKey();
   if (!key) throw new Error('OMDB API key not configured (Settings → Metadata)');
   if (!title && !imdbId) throw new Error('title or imdbId required');
+  const isEpisode = Number(season) > 0 && Number(episode) > 0;
 
   const url = new URL('https://www.omdbapi.com/');
   url.searchParams.set('apikey', key);
@@ -25,8 +26,14 @@ export async function searchOMDB({ title, year, type = 'movie', imdbId = null, s
   } else {
     url.searchParams.set('t', title);
     if (year) url.searchParams.set('y', String(year));
-    if (type) url.searchParams.set('type', type === 'series' ? 'series' : 'movie');
+    // OMDB answers a series + Season/Episode query with THAT EPISODE's plot;
+    // `type` must be left off for that query (the series type is implicit).
+    if (!isEpisode && type) url.searchParams.set('type', type === 'series' ? 'series' : 'movie');
     url.searchParams.set('plot', 'full');
+  }
+  if (isEpisode) {
+    url.searchParams.set('Season', String(Number(season)));
+    url.searchParams.set('Episode', String(Number(episode)));
   }
 
   const res = await fetch(url.toString(), { headers: { Accept: 'application/json' }, signal });
@@ -43,7 +50,9 @@ function normalizeOMDB(data) {
     imdbId: data.imdbID || null,
     title: data.Title || '',
     year: data.Year ? Number(String(data.Year).slice(0, 4)) : null,
-    type: data.Type === 'series' ? 'series' : 'movie',
+    type: data.Type === 'series' || data.Type === 'episode' ? 'series' : 'movie',
+    season: data.Season ? Number(data.Season) : null,
+    episode: data.Episode ? Number(data.Episode) : null,
     rated: data.Rated || null,
     runtime: data.Runtime || null,
     genres: data.Genre ? data.Genre.split(',').map((s) => s.trim()) : [],

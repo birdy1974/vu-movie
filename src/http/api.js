@@ -594,12 +594,21 @@ router.post('/sources/reset-health', wrap(async (req, res) => {
   res.json({ ok: true, sources: registry.listSources(), moviebox: moviebox.status() });
 }));
 
-/** Run the periodic source check now (same probe the scheduler uses). */
+/**
+ * Run the periodic source check now (same probe the scheduler uses), for
+ * every source or just the ids given (`sourceIds`, or a single `sourceId`).
+ * Each source is judged by whether it delivers a playable stream; the answer
+ * carries the per-source detail so the UI can say what happened.
+ */
 router.post('/sources/check-now', wrap(async (req, res) => {
   const sourceId = (req.body?.sourceId || req.query.sourceId || '').trim();
-  const result = await sourceCheck.checkNow(sourceId ? { sourceId } : {});
+  const bodyIds = Array.isArray(req.body?.sourceIds) ? req.body.sourceIds.map((id) => String(id)) : [];
+  const queryIds = req.query.sourceIds ? String(req.query.sourceIds).split(',').filter(Boolean) : [];
+  const sourceIds = [...new Set([...(bodyIds || []), ...queryIds])];
+  const result = await sourceCheck.checkNow(sourceIds.length ? { sourceIds } : (sourceId ? { sourceId } : {}));
   log.info('api', 'source check run on demand', { ...result });
-  res.json({ ok: true, result, sources: registry.listSources(), sourceCheck: sourceCheck.status() });
+  const verification = sourceId ? (result.details?.[sourceId] || null) : null;
+  res.json({ ok: true, result, verification, sources: registry.listSources(), sourceCheck: sourceCheck.status() });
 }));
 
 /** Manually enable/disable a source in Search (persisted in config). */
@@ -1050,8 +1059,7 @@ function bouquetEntries(streams, baseUrl) {
       description: `${s.title}${s.year ? ` (${s.year})` : ''} — ${store.resolutionFor(s) || s.upstream?.quality || s.quality || 'source'}${audio ? ` · ${audio}` : ''}`,
       audio: audio || undefined,
       subtitle: s.profile?.subtitles && s.profile.subtitles !== 'none' ? (s.profile.subtitleLanguage || '').slice(0, 3) : null,
-      season: s.upstream?.season || null,
-      series: s.title,
+      ...playlist.bouquetSeriesFields(s),
     };
   });
 }
@@ -1554,7 +1562,10 @@ router.post('/enigma2/preview', wrap(async (req, res) => {
   const streams = ids.length ? (await Promise.all(ids.map((id) => store.getStream(id)))).filter(Boolean)
     : (await store.listStreams()).slice(0, 25);
   const entries = bouquetEntries(streams, baseUrlFrom(req));
-  res.json({ ok: true, ...enigma2.previewBouquet(entries, { name: req.body?.name }) });
+  // Same split as the playlist push: movies in vu-movie, series in vu-series.
+  const { movie, series } = enigma2.previewBouquets(entries, { movieName: req.body?.name || undefined });
+  const primary = movie.entries ? movie : series;
+  res.json({ ok: true, ...primary, movie, series });
 }));
 
 router.post('/enigma2/push', wrap(async (req, res) => {
@@ -1563,11 +1574,30 @@ router.post('/enigma2/push', wrap(async (req, res) => {
     : await store.listStreams();
   if (!streams.length) return res.status(400).json({ ok: false, error: 'no streams selected' });
   const entries = bouquetEntries(streams, baseUrlFrom(req));
-  const result = await enigma2.pushBouquet(entries, { name: req.body?.name, dryRun: Boolean(req.body?.dryRun) });
+  const { movie, series } = enigma2.previewBouquets(entries, { movieName: req.body?.name || undefined });
+  const dryRun = Boolean(req.body?.dryRun);
+  const pushOne = async (bouquet, list) => (list.length
+    ? enigma2.pushBouquet(list, { name: bouquet.name, dryRun })
+    : { ok: true, skipped: true, bouquet });
+  const movieEntries = entries.filter((entry) => !enigma2.isSeriesEntry(entry));
+  const seriesEntries = entries.filter(enigma2.isSeriesEntry);
+  const movieResult = await pushOne(movie, movieEntries);
+  const seriesResult = await pushOne(series, seriesEntries);
+  const result = {
+    ok: movieResult.ok === true && seriesResult.ok !== false,
+    entries: (movieResult.entries || 0) + (seriesResult.entries || 0),
+    reloadOk: (movieResult.skipped || movieResult.reloadOk === true)
+      && (seriesResult.skipped || seriesResult.reloadOk !== false),
+    transport: movieResult.skipped ? seriesResult.transport : movieResult.transport,
+    error: movieResult.ok === true ? (seriesResult.ok === false ? seriesResult.error : null) : movieResult.error,
+    bouquet: movieResult.skipped ? seriesResult.bouquet : movieResult.bouquet,
+    movie: movieResult,
+    series: seriesResult,
+  };
   // Bouquet on the box = somebody is about to zap: prove the links now.
   // (Keep-warm works from the playlist, which auto-includes library streams;
   // a stream deliberately removed from it still gets the playback-time check.)
-  if (result.ok && !req.body?.dryRun) kickPlaylistPrewarm({ reason: 'bouquet-push', streamIds: streams.map((stream) => stream.id) });
+  if (result.ok && !dryRun) kickPlaylistPrewarm({ reason: 'bouquet-push', streamIds: streams.map((stream) => stream.id) });
   res.status(result.ok ? 200 : 502).json(result);
 }));
 

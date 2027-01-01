@@ -38,6 +38,7 @@ import {
   getConfig, describeEnigma2ServiceType, normaliseEnigma2ServiceType, ENIGMA2_SERVICE_TYPE_VALUES,
 } from '../core/config.js';
 import { repo } from '../core/db.js';
+import { kindOf } from '../playlist/history.js';
 
 /** Enigma2 expects the URL percent-encoded, but with the slashes readable. */
 export function encodeE2Url(url) {
@@ -89,6 +90,18 @@ export function markerLines(label) {
 export function episodeCode(season, episode) {
   const s = `S${String(Number(season) || 0).padStart(2, '0')}`;
   return Number(episode) > 0 ? `${s}E${String(Number(episode)).padStart(2, '0')}` : s;
+}
+
+/**
+ * Whether a bouquet entry is a series episode (and so belongs to the series
+ * bouquet, never to the movie bouquet's root). `kind` is authoritative when
+ * present: an episode whose season/episode number could not be parsed still
+ * carries `kind: 'series'` (or 'tv' / 'show' / 'episode'), and used to fall
+ * through the `series || season` check into the movie bouquet.
+ */
+export function isSeriesEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  return Boolean(entry.series || Number(entry.season) > 0 || (entry.kind && kindOf(entry.kind) === 'series'));
 }
 
 /** How a series is laid out on the box (Settings → Enigma2 → Series layout). */
@@ -198,7 +211,7 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
   for (const entry of entries) {
     if (!entry?.url) continue;
     const season = Number(entry.season) || 0;
-    if (!(entry.series || entry.kind === 'series') || !season) { sequence.push(entry); continue; }
+    if (!isSeriesEntry(entry) || !season) { sequence.push(entry); continue; }
     const show = String(entry.series || entry.title || '').trim() || 'Series';
     const key = show.toLowerCase();
     if (!shows.has(key)) {
@@ -282,11 +295,23 @@ export function buildBouquet({ name = 'vu-movie', serviceType = 4097, entries = 
  * pushes before the rename wrote `userbouquet.<base>.<slug>.tv` — those must
  * be collected too, because Enigma2 promotes every such leftover to the
  * top-level bouquet list on reload (see buildBouquet).
+ *
+ * `extraBases` covers the sibling bouquet family (series ↔ movies): a push of
+ * only one family must also delete the other's orphaned season files, or the
+ * box re-promotes them on reload even though bouquets.tv was scrubbed.
+ * `extraKeep` lists sibling season files still referenced by the sibling's
+ * main bouquet (which is about to be pushed with the same playlist).
  */
-export function staleChildFiles(names, bouquet) {
-  const base = bouquetFileBase(bouquet.name);
-  const prefixes = [`subbouquet.${base}.`, `userbouquet.${base}.`];
-  const keep = new Set(bouquet.fileNames || [bouquet.fileName]);
+export function staleChildFiles(names, bouquet, extraBases = [], extraKeep = []) {
+  const bases = [bouquetFileBase(bouquet.name), ...extraBases.map(bouquetFileBase)];
+  const prefixes = bases.flatMap((base) => [`subbouquet.${base}.`, `userbouquet.${base}.`]);
+  // The main bouquet files of every family are never "stale children", even
+  // when a push carries only one of the two families.
+  const keep = new Set([
+    ...(bouquet.fileNames || [bouquet.fileName]),
+    ...bases.map((base) => `userbouquet.${base}.tv`),
+    ...extraKeep,
+  ]);
   return [...names].filter((candidate) => prefixes.some((prefix) => candidate.startsWith(prefix))
     && candidate.endsWith('.tv') && candidate !== bouquet.fileName && !keep.has(candidate));
 }
@@ -835,21 +860,30 @@ export async function pushBouquet(entries, { name = null, dryRun = false } = {},
     transport.writeAtomic(bouquet.fileName, bouquet.text);
     bouquetUploaded = true;
     log.info('enigma2', `uploaded ${bouquet.fileName}`, { via: transportName, bytes: Buffer.byteLength(bouquet.text), seasons: bouquet.children.length });
+    // Both bouquet families (movies ↔ series): a publish that pushes only one
+    // family must still remove the other's stale season files AND scrub its
+    // top-level season lines, or Enigma2 re-promotes them on reload.
+    const familyFiles = [
+      `userbouquet.${bouquetFileBase(cfg.bouquetName)}.tv`,
+      `userbouquet.${bouquetFileBase(cfg.seriesBouquetName)}.tv`,
+    ].filter((file) => file !== bouquet.fileName);
+    const familyBases = familyFiles.map((file) => file.replace(/^(?:userbouquet|subbouquet)\./, '').replace(/\.tv$/, ''));
+    // The sibling's current season files are still live (its main bouquet
+    // references them), so never delete those while pushing the other family.
+    const siblingSeasons = [];
+    for (const sibling of familyFiles) {
+      const text = transport.read(sibling, opened.names);
+      if (text) for (const [, ref] of text.matchAll(/FROM BOUQUET "([^"]+)"/g)) siblingSeasons.push(ref);
+    }
+
     // Season files of an earlier push that this list no longer has.
-    for (const stale of staleChildFiles(opened.names, bouquet)) {
+    for (const stale of staleChildFiles(opened.names, bouquet, familyBases, siblingSeasons)) {
       if (typeof transport.remove !== 'function') { log.warn('enigma2', `${stale} is no longer used but this transport cannot delete it`); continue; }
       try { transport.remove(stale); log.info('enigma2', `removed ${stale} (season no longer in the playlist)`, { via: transportName }); }
       catch (err) { log.warn('enigma2', `could not remove ${stale}`, { error: String(err?.message || err) }); }
     }
 
-    // Scrub the sibling family's season lines too (movies ↔ series): when
-    // this publish pushes only one family, the other's stale top-level
-    // season registrations would otherwise survive forever.
-    const familyFiles = [
-      `userbouquet.${bouquetFileBase(cfg.bouquetName)}.tv`,
-      `userbouquet.${bouquetFileBase(cfg.seriesBouquetName)}.tv`,
-    ];
-    const scrubFiles = [...new Set(familyFiles)].filter((file) => file !== bouquet.fileName);
+    const scrubFiles = [...new Set(familyFiles)];
     const patched = patchBouquetsTv(bouquetsTv || '', bouquet.fileName, scrubFiles);
     if (patched.changed) {
       transport.writeAtomic('bouquets.tv', patched.text);
@@ -932,7 +966,6 @@ export function previewBouquet(entries, { name = null } = {}) {
  */
 export function previewBouquets(entries, { movieName = null, seriesName = null } = {}) {
   const cfg = getConfig().enigma2;
-  const isSeriesEntry = (entry) => Boolean(entry?.series || entry?.season);
   const movie = previewBouquet(
     entries.filter((entry) => !isSeriesEntry(entry)),
     { name: movieName || cfg.bouquetName },
@@ -945,6 +978,6 @@ export function previewBouquets(entries, { movieName = null, seriesName = null }
 }
 
 export default {
-  buildBouquet, patchBouquetsTv, pushBouquet, previewBouquet, previewBouquets, status, encodeE2Url, serviceRef,
-  matroskaOnBoxAdvice,
+  buildBouquet, patchBouquetsTv, pushBouquet, previewBouquet, previewBouquets, isSeriesEntry,
+  status, encodeE2Url, serviceRef, matroskaOnBoxAdvice,
 };

@@ -406,7 +406,7 @@ function renderSourceHealth() {
         <div class="srcrow-info"><b>${escapeHtml(source.name)}</b> <span class="mut" style="font-size:11px">${escapeHtml(source.kind || '')}</span></div>
         <div class="srcrow-actions">
           <span>${badge}</span>
-          <button class="btn sm ghost" data-source-check="${escapeHtml(source.id)}" title="Search this source now — a result re-enables it, none disables it">check</button>
+          <button class="btn sm ghost" data-source-check="${escapeHtml(source.id)}" title="Test this source now — it passes only when it returns a playable stream; no stream disables it, a stream re-enables it">test now</button>
           <button class="btn sm ghost" data-source-toggle="${escapeHtml(source.id)}" title="${source.enabled ? 'Exclude from Search (saved)' : 'Include in Search again (saved)'}">${source.enabled ? 'disable' : 'enable'}</button>
           <div class="source-health-links">${sourceLinkButtons(source, 'source-health-link')}</div>
         </div>
@@ -497,7 +497,7 @@ function renderSourceChips() {
     const details = [source.notes, domains ? `Domains: ${domains}` : ''].filter(Boolean).join(' — ');
     const stateNote = !source.enabled
       ? ' — disabled'
-      : source.health?.autoDisabled ? ' — disabled by source check (no results)'
+      : source.health?.autoDisabled ? ' — disabled by source check (no playable stream)'
         : source.health?.ok === false ? ' — failing' : '';
     return `<span class="source-chip-option">
       <span class="chip ${state.selectedSources.includes(source.id) ? 'on' : ''}${source.enabled ? '' : ' off'}" data-id="${escapeHtml(source.id)}" role="button" tabindex="0"
@@ -508,6 +508,45 @@ function renderSourceChips() {
   }).join('') || '<span class="meta">no sources configured</span>';
   const count = $('#sources-count');
   if (count) count.textContent = `${state.selectedSources.length}/${state.sources.length} selected`;
+}
+
+/**
+ * "Test now" — test the ticked sources (or every source when none is ticked)
+ * the same way the schedule does: a source only passes when it hands out a
+ * stream that actually plays. The server disables the ones that do not and
+ * re-enables the ones that do; the answer tells us which is which.
+ */
+async function testSourcesNow(event) {
+  const button = event?.currentTarget || $('#btn-search-test-now');
+  if (!button || button.disabled) return;
+  const chosen = state.selectedSources.length
+    ? state.selectedSources
+    : state.sources.filter((source) => source.enabled).map((source) => source.id);
+  if (!chosen.length) { toast('No sources to test', 'warn'); return; }
+  const label = button.textContent;
+  button.disabled = true;
+  button.textContent = '… testing';
+  toast(`Testing ${chosen.length} source${chosen.length === 1 ? '' : 's'} — a source only passes when it returns a playable stream`, 'info', 6000);
+  try {
+    const data = await api('/api/sources/check-now', { method: 'POST', body: { sourceIds: chosen }, silent: true });
+    const result = data.result || {};
+    const failed = new Set((result.failed || []).map((entry) => entry.sourceId));
+    const passed = (result.checked || []).filter((id) => !failed.has(id));
+    const failedNote = (result.failed || []).map((entry) => `${entry.sourceId}: ${entry.error || 'no playable stream'}`);
+    if (passed.length && !failedNote.length) {
+      toast(`${passed.length} source${passed.length === 1 ? '' : 's'} returned a playable stream`, 'ok', 7000);
+    } else if (failedNote.length && !passed.length) {
+      toast(`No playable stream from ${failedNote.length} source${failedNote.length === 1 ? '' : 's'} — ${failedNote.join('; ')}`, 'err', 12000);
+    } else {
+      toast(`${passed.length} source${passed.length === 1 ? '' : 's'} OK${failedNote.length ? `, ${failedNote.length} without a playable stream: ${failedNote.join('; ')}` : ''}`, failedNote.length ? 'warn' : 'ok', 12000);
+    }
+    await loadSources();
+  } catch (error) {
+    toast(`Source test failed: ${error?.message || error}`, 'err', 10000);
+  } finally {
+    button.disabled = false;
+    button.textContent = label;
+  }
 }
 
 function safeImageUrl(value) {
@@ -3098,6 +3137,7 @@ function wireFind() {
   $('#btn-search')?.addEventListener('click', doSearch);
   $('#btn-search-discover')?.addEventListener('click', () => openDiscoveryModal('find'));
   $('#btn-search-watchlist')?.addEventListener('click', () => openDiscoveryModal('find', 'watchlist'));
+  $('#btn-search-test-now')?.addEventListener('click', testSourcesNow);
   $('#q')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') doSearch(); });
   $('#btn-sources-all')?.addEventListener('click', () => { state.selectedSources = state.sources.map((source) => source.id); renderSourceChips(); saveSearchState(); });
   $('#btn-sources-none')?.addEventListener('click', () => { state.selectedSources = []; renderSourceChips(); saveSearchState(); });
@@ -3310,9 +3350,16 @@ function wireFind() {
     }
     const check = event.target.closest('[data-source-check]');
     if (check) {
-      api('/api/sources/check-now', { method: 'POST', body: { sourceId: check.dataset.sourceCheck } })
-        .then(() => loadSources())
-        .catch(() => {});
+      const sourceId = check.dataset.sourceCheck;
+      check.disabled = true;
+      api('/api/sources/check-now', { method: 'POST', body: { sourceIds: [sourceId] }, silent: true })
+        .then((data) => {
+          const detail = data?.result?.details?.[sourceId];
+          if (detail?.ok) toast(`${sourceId}: playable stream returned (${detail.playable || 0} of ${detail.candidates || 0} candidate(s))`, 'ok', 7000);
+          else toast(`${sourceId}: no playable stream — ${detail?.error || 'disabled until it delivers one'}`, 'err', 10000);
+        })
+        .catch((error) => toast(`Source test failed: ${error?.message || error}`, 'err', 9000))
+        .finally(() => { check.disabled = false; loadSources().catch(() => {}); });
     }
   });
   clearSelection();
@@ -4304,7 +4351,7 @@ const SETTINGS_LABELS = {
   'enigma2.autoPushDelaySec': ['Auto push delay (s)', 'How long a burst of edits is collected before the one push that follows — re-ordering five items or ticking three boxes is one upload. 0 = push right away; 5 by default.'],
 
   'scraper.browserConcurrency': ['Browser concurrency', 'How many headless pages may resolve at the same time.'],
-  'scraper.sourceCheckIntervalMinutes': ['Source check interval (min)', 'Every N minutes the server searches every source once with a test query — disabled sources included. A source that returns results is (re-)enabled, one that returns none is disabled until a later check finds results again. A source that errors during a normal search also sits out the next one. 0 turns the periodic check off.'],
+  'scraper.sourceCheckIntervalMinutes': ['Source check interval (min)', 'Every N minutes the server tests every source — disabled sources included — with a test query. A source only counts as good when it hands back a stream that actually plays (a search page that answers is not enough). A source with a playable stream is (re-)enabled, one without is disabled until a later test gets a playable stream. A source that errors during a normal search also sits out the next one. 0 turns the periodic check off.'],
   'scraper.browserIdleSeconds': ['Browser idle (s)', 'Close the headless browser after this many idle seconds.'],
   'scraper.resolveTimeoutMs': ['Resolve timeout (ms)', 'Give up on one candidate after this long.'],
   'scraper.probeCandidates': ['Probe candidates', 'Run ffprobe on every candidate so dead mirrors are filtered out.'],

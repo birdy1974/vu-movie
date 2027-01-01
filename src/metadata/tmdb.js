@@ -243,11 +243,11 @@ export async function getTVSeasons(tmdbId) {
  * List the episodes of one season: [{ episode, name, airDate, overview,
  * runtime, still }]. Pure normalizer below is unit tested; this does the I/O.
  */
-export async function getSeasonEpisodes(tmdbId, seasonNumber) {
+export async function getSeasonEpisodes(tmdbId, seasonNumber, signal = undefined) {
   if (!tmdbId) throw new Error('tmdbId required');
   const season = Number(seasonNumber);
   if (!Number.isFinite(season)) throw new Error('seasonNumber required');
-  const data = await tmdbFetch(`/tv/${encodeURIComponent(String(tmdbId))}/season/${season}`);
+  const data = await tmdbFetch(`/tv/${encodeURIComponent(String(tmdbId))}/season/${season}`, {}, signal);
   return normalizeSeasonEpisodes(data);
 }
 

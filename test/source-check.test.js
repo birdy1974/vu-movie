@@ -1,7 +1,13 @@
 /**
- * Periodic source check — a source that stops answering leaves Search and
- * comes back when it answers again; a source that errors during a normal
- * search sits out exactly the next one.
+ * Periodic source check — a source only counts as good when it hands out a
+ * stream that actually plays; a search page that answers but yields no
+ * playable stream disables the source, and it comes back when a stream plays
+ * again. A source that errors during a normal search sits out exactly the
+ * next one.
+ *
+ * The verify pipeline (resolve + ffprobe) is replaced with stubs through
+ * `registry._setVerifyDepsForTest`: this is a unit test of the criteria, so
+ * it must not need Chromium or ffprobe.
  *
  * Runs against a local fake API source and a throwaway config file, so no
  * test touches the network or the operator's real settings. `node --test`
@@ -25,7 +31,10 @@ const config = await import('../src/core/config.js');
 const registry = await import('../src/scrapers/registry.js');
 const sourceCheck = await import('../src/scrapers/source-scheduler.js');
 
-/** A fake API-kind source whose answers the test flips between modes. */
+/**
+ * A fake API-kind source whose answers the test flips between modes.
+ * `state.mode`: 'ok' (search returns a row) | 'empty' (no rows) | 'error'.
+ */
 async function fakeSource(t, id) {
   const state = { mode: 'ok', hits: 0 };
   const server = createServer((req, res) => {
@@ -57,11 +66,43 @@ async function fakeSource(t, id) {
     config.saveConfig({ sources: { disabled: [], enabled: [] } });
     registry.loadSources({ force: true });
     registry.resetSourceHealth(id);
+    registry._setVerifyDepsForTest(null);
     sourceCheck._setTargetsForTest(null);
     sourceCheck.stop();
     await new Promise((resolve) => server.close(resolve));
   });
-  return { state, recipe };
+  return { state, recipe, home };
+}
+
+/**
+ * Install the verify stubs: a resolved stream exists only when `streams.ok`
+ * says so, and ffprobe only finds video when `playable.ok` says so.
+ */
+function stubVerify({ streams = true, playable = true, error = null, sourceOf = null } = {}) {
+  const calls = { resolved: 0, probed: 0 };
+  registry._setVerifyDepsForTest({
+    resolve: async ({ sourceId }) => {
+      calls.resolved += 1;
+      if (!streams) return { candidates: [], error };
+      return {
+        candidates: [{
+          url: 'http://cdn.test/movie.mp4',
+          sourceId: sourceOf || sourceId,
+          kind: 'file',
+        }],
+      };
+    },
+    prober: async (candidates) => {
+      calls.probed += 1;
+      return candidates.map((candidate) => ({
+        ...candidate,
+        ok: playable,
+        probe: playable ? { video: { height: 1080, codec: 'h264' }, audio: [{ codec: 'aac' }] } : null,
+        error: playable ? null : (error || 'probe failed (dead mirror, expired token, geo-block or unsupported container)'),
+      }));
+    },
+  });
+  return calls;
 }
 
 const searchOnly = (id) => registry.searchAll('the movie', {
@@ -87,30 +128,69 @@ test('the check defaults to every 15 minutes and 0 turns it off', () => {
   }
 });
 
-test('a source giving no results is disabled by the check and re-enabled when it answers again', async (t) => {
+test('a source whose stream does not play is disabled and re-enabled when one plays again', async (t) => {
   const { state } = await fakeSource(t, 'check-empty-test');
-  state.mode = 'empty';
+  state.mode = 'ok';
+  // The search page answers (a row comes back), but nothing behind it plays.
+  const broken = stubVerify({ playable: false });
 
   const first = await sourceCheck.checkNow({ sourceId: 'check-empty-test' });
   assert.deepEqual(first.disabled, ['check-empty-test']);
   assert.equal(registry.healthOf('check-empty-test').autoDisabled, true);
+  assert.equal(registry.healthOf('check-empty-test').ok, false);
+  assert.ok(broken.resolved > 0, 'the result was resolved');
+  assert.ok(broken.probed > 0, 'and its candidate was probed');
+  assert.equal(first.details['check-empty-test'].playable, 0);
+  assert.match(first.details['check-empty-test'].error, /probe failed|no playable stream/);
   const hitsAfterProbe = state.hits;
 
   // Search skips it without asking the provider again, and says why.
   const skipped = await searchOnly('check-empty-test');
   assert.deepEqual(skipped.results, []);
   assert.equal(skipped.providerErrors.length, 1);
-  assert.match(skipped.providerErrors[0].error, /source check found no results/);
+  assert.match(skipped.providerErrors[0].error, /periodic source check found no playable stream/);
   assert.equal(state.hits, hitsAfterProbe, 'an excluded source is not searched');
 
+  // A source that returns no rows at all is no better: it stays out of Search
+  // (it is already excluded, so the sweep does not report it as newly disabled).
+  state.mode = 'empty';
+  const none = await sourceCheck.checkNow({ sourceId: 'check-empty-test' });
+  assert.deepEqual(none.failed.map((entry) => entry.sourceId), ['check-empty-test']);
+  assert.equal(registry.healthOf('check-empty-test').autoDisabled, true);
+  assert.deepEqual(none.disabled, []);
+
+  // Now a candidate passes the probe: the source comes back.
   state.mode = 'ok';
+  stubVerify({ playable: true });
   const second = await sourceCheck.checkNow({ sourceId: 'check-empty-test' });
   assert.deepEqual(second.reenabled, ['check-empty-test']);
   assert.equal(registry.healthOf('check-empty-test').autoDisabled, false);
+  assert.equal(second.details['check-empty-test'].playable, 1);
 
   const back = await searchOnly('check-empty-test');
   assert.equal(back.results.length, 1);
   assert.equal(back.providerErrors.length, 0);
+});
+
+test('a search page that answers is not enough — only a playable stream counts', async (t) => {
+  const { state } = await fakeSource(t, 'check-answer-only-test');
+  state.mode = 'ok';
+  // The site answers its search (and its page), but the candidate never probes
+  // — the exact case a "is the website reachable" criterion would wrongly pass.
+  const calls = stubVerify({ streams: true, playable: false });
+  const outcome = await registry.verifySource('check-answer-only-test', 'the');
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.results, 1, 'the search did return a result');
+  assert.equal(calls.probed, 1, 'the candidate was actually probed');
+  assert.equal(registry.healthOf('check-answer-only-test').ok, false);
+
+  // Candidates handed out by another layer (MovieBox/external) do not count
+  // for this source's verdict.
+  stubVerify({ streams: true, playable: true, sourceOf: 'moviebox' });
+  const borrowed = await registry.verifySource('check-answer-only-test', 'the');
+  assert.equal(borrowed.ok, false, 'a stream from another layer is not this source delivering');
+  assert.match(borrowed.error, /no stream from this source|no playable stream/);
+  assert.equal(registry.healthOf('check-answer-only-test').ok, false);
 });
 
 test('a source erroring during a normal search sits out the next search only', async (t) => {
@@ -165,6 +245,7 @@ test('a clean empty search does not disable the source for the next search', asy
 test('a sweep leaves a source in circuit-breaker cooldown alone', async (t) => {
   const { state } = await fakeSource(t, 'check-cooldown-test');
   state.mode = 'ok';
+  stubVerify({ playable: true });
   // Two hard-pattern failures trip the breaker's first real cooldown (60 s).
   registry.noteSourceError('check-cooldown-test', 'captcha challenge');
   registry.noteSourceError('check-cooldown-test', 'captcha challenge');
@@ -178,7 +259,7 @@ test('a sweep leaves a source in circuit-breaker cooldown alone', async (t) => {
   assert.equal(registry.healthOf('check-cooldown-test').autoDisabled, false, 'cooldown alone does not disable');
 });
 
-test('a disabled source is tested too: no result leaves it disabled, a result enables it', async (t) => {
+test('a disabled source is tested too: no playable stream leaves it disabled, one enables it', async (t) => {
   const { state } = await fakeSource(t, 'check-disabled-test');
   config.saveConfig({ sources: { disabled: ['check-disabled-test'] } });
   registry.loadSources({ force: true });
@@ -186,21 +267,36 @@ test('a disabled source is tested too: no result leaves it disabled, a result en
   assert.equal(entry().enabled, false);
 
   sourceCheck._setTargetsForTest(['check-disabled-test']);
-  state.mode = 'empty';
+  state.mode = 'ok';
+  stubVerify({ playable: false });
   let result = await sourceCheck.checkNow();
   assert.ok(result.checked.includes('check-disabled-test'), 'the disabled source was probed');
   assert.ok(state.hits > 0, 'the provider was actually asked');
-  assert.equal(entry().enabled, false, 'no result: still disabled');
+  assert.equal(entry().enabled, false, 'no playable stream: still disabled');
   assert.ok(config.getConfig().sources.disabled.includes('check-disabled-test'));
   assert.equal(registry.healthOf('check-disabled-test').autoDisabled, false, 'already disabled: nothing extra to exclude');
   assert.deepEqual(result.reenabled, []);
 
+  // A playable stream switches it back on in config.
   state.mode = 'ok';
+  stubVerify({ playable: true });
   result = await sourceCheck.checkNow();
   assert.deepEqual(result.reenabled, ['check-disabled-test']);
-  assert.equal(entry().enabled, true, 'a result enables the source');
+  assert.equal(entry().enabled, true, 'a playable stream enables the source');
   assert.ok(!config.getConfig().sources.disabled.includes('check-disabled-test'), 'the enablement is persisted');
+  assert.equal(result.details['check-disabled-test'].playable, 1);
 
   const back = await searchOnly('check-disabled-test');
   assert.equal(back.results.length, 1);
+});
+
+test('a manual test of explicit sourceIds only probes those sources', async (t) => {
+  await fakeSource(t, 'check-one-test');
+  await fakeSource(t, 'check-two-test');
+  const calls = stubVerify({ playable: true });
+  const result = await sourceCheck.checkNow({ sourceIds: ['check-one-test'] });
+  assert.deepEqual(result.checked, ['check-one-test']);
+  assert.equal(result.details['check-two-test'], undefined);
+  assert.equal(calls.resolved, 1);
+  assert.deepEqual(result.failed, []);
 });

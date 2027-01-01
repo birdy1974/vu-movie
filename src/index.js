@@ -126,7 +126,7 @@ async function main() {
   if (autoremove.start()) log.info('playlist', 'watched items leave the playlist by themselves', { watchedPercent: autoremove.settings().watchedPercent, delaySec: autoremove.settings().delaySec });
   if (seriesSchedule.start()) log.info('playlist', 'series schedule enabled — new seasons/episodes of the series in the playlist are added automatically', { intervalMinutes: seriesSchedule.settings().intervalMinutes });
   if (watcharr.start()) log.info('watcharr', 'two-way sync enabled', { url: watcharr.settings().url, everyMinutes: watcharr.settings().syncIntervalMinutes });
-  if (sourceCheck.start()) log.info('scraper', 'source checks enabled — dead sources leave Search and come back when they answer again', { everyMinutes: sourceCheck.settings().intervalMinutes, probeQuery: sourceCheck.settings().probeQuery });
+  if (sourceCheck.start()) log.info('scraper', 'source checks enabled — a source leaves Search when it returns no playable stream and comes back when it does again', { everyMinutes: sourceCheck.settings().intervalMinutes, probeQuery: sourceCheck.settings().probeQuery });
 
   // ---- graceful shutdown ----
   // Every child this process spawned must be dead before we exit. The old
