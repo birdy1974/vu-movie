@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { buildBouquet } from '../src/enigma2/index.js';
-import { epgItems, buildXmltv, buildChannels, buildSource, pushPlaylistEpg, readPlaylistEpgStatus, externalEpgCollisions, epgIdentity, EPG_DIR, HELPER_DIR, STATUS_DIR } from '../src/enigma2/epg.js';
+import { epgItems, buildXmltv, buildChannels, buildSource, pushPlaylistEpg, readPlaylistEpgStatus, externalEpgCollisions, epgIdentity, EPG_DIR, HELPER_DIR, STATUS_DIR, HELPER_VERSION } from '../src/enigma2/epg.js';
 import { enrichEpgPlots } from '../src/enigma2/epg-metadata.js';
 
 const entries = [
@@ -116,7 +116,7 @@ test('push stages helper, mappings and data before the request; status is never 
   assert.ok(receiver.files.get(HELPER_DIR).get('plugin.py').includes('WHERE_AUTOSTART'));
   assert.equal(JSON.parse(receiver.files.get(EPG_DIR).get('vumovie.json')).requestId, 'one');
   assert.equal(readPlaylistEpgStatus({}, 'one', { transportFor: receiver.transportFor }).state, 'queued');
-  receiver.files.get(STATUS_DIR).set('vumovie-epg.status.json', JSON.stringify({ requestId: 'one', state: 'finished', heartbeat: Date.now(), message: 'done' }));
+  receiver.files.get(STATUS_DIR).set('vumovie-epg.status.json', JSON.stringify({ requestId: 'one', state: 'finished', heartbeat: Date.now(), message: 'done', helperVersion: 2 }));
   assert.equal(readPlaylistEpgStatus({}, 'one', { transportFor: receiver.transportFor }).state, 'finished');
   assert.equal(readPlaylistEpgStatus({}, 'old', { transportFor: receiver.transportFor }).state, 'superseded');
   const again = pushPlaylistEpg(entries, bouquet, {}, { ...options, requestId: 'two' });
@@ -221,4 +221,65 @@ test('a push with an external EPG collision drops only that entry and says so', 
   const published = JSON.parse(receiver.files.get(EPG_DIR).get('vumovie.json'));
   assert.deepEqual(published.items.map((item) => item.title), ['Other']);
   assert.ok(!receiver.files.get(EPG_DIR).get('vumovie.xml').includes('Amélie'));
+});
+
+test('an older helper running in Enigma2 memory is reported as a restart, not as bad data', () => {
+  // A helper loaded before the last Enigma2 GUI restart keeps its old code
+  // even though the newer plugin.py is already on disk. The old build only
+  // accepted userbouquet.* names, so it rejected the subbouquet.* season
+  // files the current sender publishes with "Invalid vu-movie bouquet name
+  // in EPG data." — which reads like corrupt data instead of the GUI restart
+  // it actually needs.
+  const receiver = fakeReceiver();
+  pushPlaylistEpg(entries, bouquet, {}, { transportFor: receiver.transportFor, requestId: 'stale', now: Date.UTC(2026, 9, 30) });
+  // A pre-version handshake helper reports no helperVersion at all.
+  receiver.files.get(STATUS_DIR).set('vumovie-epg.status.json', JSON.stringify({
+    requestId: 'stale', state: 'error', heartbeat: Date.now(),
+    message: 'Invalid vu-movie bouquet name in EPG data.',
+  }));
+  const status = readPlaylistEpgStatus({}, 'stale', { transportFor: receiver.transportFor });
+  assert.equal(status.state, 'error');
+  assert.equal(status.helperStale, true);
+  assert.equal(status.helperVersion, 0);
+  assert.match(status.message, /older vu-movie EPG helper/);
+  assert.match(status.message, /Restart the Enigma2 GUI/);
+  assert.match(status.message, /Invalid vu-movie bouquet name/, 'the receiver’s own words are kept');
+  // A helper one version behind is stale too.
+  receiver.files.get(STATUS_DIR).set('vumovie-epg.status.json', JSON.stringify({
+    requestId: 'stale', state: 'error', heartbeat: Date.now(), helperVersion: 1, message: 'Invalid vu-movie bouquet name in EPG data.',
+  }));
+  const oneBehind = readPlaylistEpgStatus({}, 'stale', { transportFor: receiver.transportFor });
+  assert.equal(oneBehind.helperStale, true);
+  assert.match(oneBehind.message, /v1/);
+  // A current helper's own verdict passes through untouched.
+  receiver.files.get(STATUS_DIR).set('vumovie-epg.status.json', JSON.stringify({
+    requestId: 'stale', state: 'finished', heartbeat: Date.now(), helperVersion: 2, message: 'EPGImport finished.', events: 12,
+  }));
+  const current = readPlaylistEpgStatus({}, 'stale', { transportFor: receiver.transportFor });
+  assert.equal(current.state, 'finished');
+  assert.equal(current.helperStale, undefined);
+  assert.equal(current.events, 12);
+});
+
+test('the bundled receiver helper reports its version and accepts subbouquet.* season files', () => {
+  const run = spawnSync('python3', ['-c', `
+import importlib.util, json, sys, types
+class T:
+    def __init__(self): self.callback = []
+    def start(self, *a): pass
+    def stop(self): pass
+class D:
+    WHERE_AUTOSTART = 1
+    def __init__(self, **k): pass
+sys.modules['enigma'] = types.SimpleNamespace(eTimer=T)
+sys.modules['Plugins'] = types.ModuleType('Plugins')
+sys.modules['Plugins.Plugin'] = types.SimpleNamespace(PluginDescriptor=D)
+spec = importlib.util.spec_from_file_location('bridge', 'src/enigma2/receiver/plugin.py')
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+print(json.dumps({'version': m.HELPER_VERSION}))
+`], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  const reported = JSON.parse(run.stdout || '{}').version;
+  assert.ok(reported >= 2, 'the helper carries the version the app compares against');
+  assert.equal(HELPER_VERSION, reported, 'the app and the helper agree on the version');
 });

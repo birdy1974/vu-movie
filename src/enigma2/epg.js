@@ -7,6 +7,8 @@ export const EPG_DIR = '/etc/epgimport';
 export const STATUS_DIR = '/tmp';
 export const HELPER_DIR = '/usr/lib/enigma2/python/Plugins/Extensions/VuMovieEpg';
 export const SOURCE_NAME = 'vu-movie plot information';
+/** Must match HELPER_VERSION in receiver/plugin.py (see readPlaylistEpgStatus). */
+export const HELPER_VERSION = 2;
 const helperFile = new URL('./receiver/plugin.py', import.meta.url);
 const cleanXml = (text) => String(text ?? '').replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g, '');
 const escapeXml = (text) => cleanXml(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&apos;');
@@ -214,6 +216,22 @@ export function readPlaylistEpgStatus(cfg, requestId = '', { transportFor = ftpF
   if (!request.id) return { state: 'not_configured', message: 'No vu-movie EPG request found on the receiver.' };
   if (status.requestId !== request.id || !Number.isFinite(Number(status.heartbeat)) || Date.now() - Number(status.heartbeat) > 45000) {
     return { state: 'queued', requestId: request.id, message: 'Waiting for the receiver helper. If newly installed, restart the Enigma2 GUI; otherwise check that the receiver is running.' };
+  }
+  // A helper already loaded in Enigma2 keeps running the code it started
+  // with: uploading a newer plugin.py does not replace it until the GUI
+  // restarts. That helper rejects the newer data (the subbouquet.* season
+  // files) with "Invalid vu-movie bouquet name in EPG data.", which reads
+  // like corrupt data instead of the restart it is. Report the version so
+  // the message says what to do.
+  const running = Number(status.helperVersion);
+  if (!Number.isFinite(running) || running < HELPER_VERSION) {
+    return {
+      ...status,
+      state: 'error',
+      helperStale: true,
+      helperVersion: Number.isFinite(running) ? running : 0,
+      message: `The receiver is running an older vu-movie EPG helper (v${Number.isFinite(running) ? running : '1'} this app expects v${HELPER_VERSION}): it cannot read the current EPG data and refuses the import. Restart the Enigma2 GUI once (the updated helper was already uploaded) and push again.${status.message ? ` Receiver said: ${status.message}` : ''}`,
+    };
   }
   return status;
 }

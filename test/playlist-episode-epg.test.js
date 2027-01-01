@@ -171,3 +171,77 @@ test('OMDB Season/Episode supplies the episode plot when TMDB has no overview', 
     globalThis.fetch = previousFetch;
   }
 });
+
+test('an episode plot still resolves when the series year is not the first-air year', async () => {
+  // Field report: series episodes published "No plot available." while movies
+  // had their plot. TMDB filters /search/tv on first_air_date_year strictly and
+  // a scraper's year for a show is often the season/episode year (2025 for a
+  // show that started in 2018), so the search came back empty and nothing
+  // retried without the filter. The show title may also keep its "(2025)".
+  const previousFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url) => {
+    const text = String(url);
+    calls.push(text);
+    if (text.includes('/search/tv')) {
+      // Real TMDB behaviour: the year filter is an exact match.
+      if (/first_air_date_year=(?!2018\b)\d{4}/.test(text)) return new Response(JSON.stringify({ results: [] }), { status: 200 });
+      return new Response(JSON.stringify({ results: [{ id: 55, name: 'The Wire', first_air_date: '2002-06-02', overview: 'Show-level overview' }] }), { status: 200 });
+    }
+    if (text.includes('/tv/55/season/3')) {
+      return new Response(JSON.stringify({ episodes: [{ episode_number: 4, name: 'Hamsterdam', overview: 'Hamsterdam overview' }] }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  try {
+    const found = await plots.lookupPlot(plots.plotQuery({
+      title: 'The Wire (2002) S03E04', kind: 'series', season: 3, episode: 4, year: 2005,
+    }));
+    assert.equal(found?.plot, 'Hamsterdam overview', 'the episode plot resolves despite the year mismatch');
+    const retried = calls.filter((url) => url.includes('/search/tv'));
+    assert.ok(retried.some((url) => url.includes('first_air_date_year=2005')), 'the exact search runs first');
+    assert.ok(retried.some((url) => !url.includes('first_air_date_year')), 'and is retried without the year filter');
+    assert.ok(!retried.some((url) => url.includes('The%20Wire%20(2002)') || url.includes('The+Wire+(2002)')),
+      'the year suffix is not part of the show name asked of TMDB');
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
+
+test('a movie still needs a matching year; a series may be older than the record year', async () => {
+  // Movies keep the ±1 year rule; for a show only a *later* first-air year
+  // rules it out (a show already running is the same show).
+  assert.equal(plots.matchesTitle({ title: 'Heat', year: 1995, kind: 'movie' }, { title: 'Heat', year: 1986 }), false);
+  assert.equal(plots.matchesTitle({ title: 'Heat', year: 1995, kind: 'movie' }, { title: 'Heat', year: 1995 }), true);
+  assert.equal(plots.matchesTitle({ title: 'Trinity', year: 2025, kind: 'series' }, { title: 'Trinity', year: 2018 }), true);
+  assert.equal(plots.matchesTitle({ title: 'Trinity', year: 2018, kind: 'series' }, { title: 'Trinity', year: 2025 }), false);
+  assert.equal(plots.matchesTitle({ title: 'Trinity', year: 2025, kind: 'series' }, { title: 'Other Show', year: 2025 }), false);
+});
+
+test('an episode that exists only as a title ("Show S01E02") still gets its episode plot', async () => {
+  // Records written without season/episode fields (an older stream, or one
+  // added outside the picker) used to be queried as the literal title
+  // "Trinity S01E02", which matches no provider title — every such episode
+  // published "No plot available.". The numbers are parsed from the title.
+  const q = plots.plotQuery({ title: 'Trinity S01E02', kind: 'series', year: 2025 });
+  assert.equal(q.title, 'Trinity');
+  assert.equal(q.season, 1);
+  assert.equal(q.episode, 2);
+
+  const previousFetch = globalThis.fetch;
+  const urls = [];
+  globalThis.fetch = async (url) => {
+    const text = String(url);
+    urls.push(text);
+    if (text.includes('/search/tv')) return new Response(JSON.stringify({ results: [{ id: 88, name: 'Trinity', first_air_date: '2018-01-01', overview: 'Show overview' }] }), { status: 200 });
+    if (text.includes('/tv/88/season/1')) return new Response(JSON.stringify({ episodes: [{ episode_number: 2, name: 'Two', overview: 'Second episode' }] }), { status: 200 });
+    return new Response('{}', { status: 404 });
+  };
+  try {
+    const found = await plots.lookupPlot({ title: 'Trinity S01E02', kind: 'series', year: 2025 });
+    assert.equal(found?.plot, 'Second episode');
+    assert.ok(urls.some((url) => url.includes('/tv/88/season/1')), 'the season endpoint was asked');
+  } finally {
+    globalThis.fetch = previousFetch;
+  }
+});
