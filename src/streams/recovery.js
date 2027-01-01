@@ -19,6 +19,7 @@ import * as registry from '../scrapers/registry.js';
 import * as relay from './relay.js';
 import * as store from './store.js';
 import * as readiness from './readiness.js';
+import * as history from '../playlist/history.js';
 import { BROKEN_STATES, checkStreams } from '../playlist/check.js';
 
 const MAX_MATCHES_PER_PROVIDER = 3;
@@ -42,18 +43,65 @@ function targetFor(stream) {
   };
 }
 
+/**
+ * The title a provider's search should be asked for, and the title its rows
+ * must match.
+ *
+ * A series stream is *one episode*: its title is "Trinity S01E05", but no
+ * source's catalogue or search page lists episodes — they list the show. Asking
+ * for the episode title and then demanding a row whose canonical key equals
+ * "trinity s01e05" meant a series episode could never be recovered: a dead
+ * upstream stayed dead, and the audio repair for a silent one always gave up
+ * with "no re-resolve found a version with audio". Movies are unaffected.
+ */
+function searchTitleFor(stream) {
+  if (mediaKind(stream.kind) !== 'series') return String(stream.title || '');
+  const show = history.showTitle(stream.title).replace(/\s*\((?:19|20)\d{2}\)\s*$/, '').trim();
+  return show || String(stream.title || '');
+}
+
+/**
+ * The season/episode of a series stream record — the stored fields first, the
+ * title as the fallback for records added before the picker kept them
+ * ("Trinity S01E05" — the same rule plots.js uses for episode plots). A
+ * recovery that passed 0/0 resolved the show again without asking for the
+ * right episode, which handed back a different episode's stream.
+ */
+function episodeOfStream(stream) {
+  if (mediaKind(stream.kind) !== 'series') return { season: 0, episode: 0 };
+  const season = Number(stream.upstream?.season) || 0;
+  const episode = Number(stream.upstream?.episode) || 0;
+  if (season > 0 && episode > 0) return { season, episode };
+  const fromTitle = history.episodeOf({ title: stream.title });
+  return { season: season || fromTitle?.season || 0, episode: episode || fromTitle?.episode || 0 };
+}
+
 function matchingResults(results, stream) {
-  const expectedTitle = registry.canonicalTitleKey(stream.title);
+  const expectedTitle = registry.canonicalTitleKey(searchTitleFor(stream));
   const expectedKind = mediaKind(stream.kind);
   const expectedYear = Number(stream.year) || null;
   if (!expectedTitle) return [];
+  // A source that does list episodes by name ("Trinity S01E05") is matched
+  // too: the canonical show key alone would skip its row.
+  const acceptedTitles = new Set([expectedTitle]);
+  if (expectedKind === 'series') {
+    const full = registry.canonicalTitleKey(stream.title);
+    if (full) acceptedTitles.add(full);
+  }
 
   return (Array.isArray(results) ? results : []).map((result, index) => {
-    if (!result?.url || registry.canonicalTitleKey(result.title) !== expectedTitle) return null;
+    if (!result?.url || !acceptedTitles.has(registry.canonicalTitleKey(result.title))) return null;
     if (result.kind && mediaKind(result.kind) !== expectedKind) return null;
     const year = Number(result.year) || null;
-    // A same-title remake is not an acceptable replacement when both years are known.
-    if (expectedYear && year && year !== expectedYear) return null;
+    // A same-title remake is not an acceptable replacement when both years are
+    // known. A series is the exception, for the same reason plots.js treats it
+    // so: the record's year is often the season/episode year a scraper listed
+    // ("Trinity (2025)"), while the catalogue row carries the show's first-air
+    // year — an older show is the same show, only a show that starts later is
+    // ruled out.
+    const yearsAgree = !expectedYear || !year
+      || (expectedKind === 'series' ? year <= expectedYear + 1 : year === expectedYear);
+    if (!yearsAgree) return null;
     return {
       result,
       index,
@@ -67,8 +115,9 @@ function matchingResults(results, stream) {
 async function searchOriginalProvider(stream, { searchSource = registry.searchSource, searchAll = registry.searchAll, signal } = {}) {
   const sourceId = String(stream.source_id || '');
   if (!sourceId) return [];
+  const query = searchTitleFor(stream);
   if (sourceId === 'moviebox') {
-    const found = await searchAll(stream.title, {
+    const found = await searchAll(query, {
       sources: [], type: mediaKind(stream.kind), includeMoviebox: true,
       limitPerSource: 6, detailed: true, signal,
     });
@@ -76,14 +125,14 @@ async function searchOriginalProvider(stream, { searchSource = registry.searchSo
   }
   const source = registry.getSource(sourceId);
   if (!source || source.enabled === false) return [];
-  const rows = await searchSource(source, stream.title, { signal });
+  const rows = await searchSource(source, query, { signal });
   return matchingResults(rows, stream);
 }
 
 async function searchOtherProviders(stream, { searchAll = registry.searchAll, signal } = {}) {
   const previousSource = String(stream.source_id || '');
   const sources = registry.loadSources().filter((source) => source.enabled && source.id !== previousSource).map((source) => source.id);
-  const found = await searchAll(stream.title, {
+  const found = await searchAll(searchTitleFor(stream), {
     sources,
     type: mediaKind(stream.kind),
     limitPerSource: 6,
@@ -108,14 +157,17 @@ async function resolveFromResults(stream, results, {
     if (signal?.aborted) throw Object.assign(new Error('stream recovery aborted'), { name: 'AbortError' });
     try {
       const sourceId = result.sourceId || '';
+      const wanted = episodeOfStream(stream);
       const resolved = await resolveTarget({
         url: result.url,
         sourceId,
-        title: stream.title,
+        // The SHOW for a series, not the episode title: resolveTarget's MovieBox
+        // fallback matches by title, and "Trinity S01E05" matches no show.
+        title: searchTitleFor(stream),
         year: stream.year || result.year || null,
         kind: mediaKind(stream.kind),
-        season: Number(stream.upstream?.season) || 0,
-        episode: Number(stream.upstream?.episode) || 0,
+        season: wanted.season,
+        episode: wanted.episode,
         useBrowser: sourceId !== 'moviebox',
         signal,
       });
@@ -205,8 +257,11 @@ async function refreshRecord(stream, candidate) {
     description: stream.description,
     candidate: { ...candidate, sourceId: candidate.sourceId || stream.source_id },
     profile: stream.profile || {},
-    season: stream.upstream?.season || null,
-    episode: stream.upstream?.episode || null,
+    // The stored S/E (or the one in the title for old records): a refresh must
+    // not turn an episode into a season-less series entry, or the playlist and
+    // the bouquet lose the episode grouping the record already had.
+    season: episodeOfStream(stream).season || stream.upstream?.season || null,
+    episode: episodeOfStream(stream).episode || stream.upstream?.episode || null,
   });
   // If a session was idling on the dead URL, make the next request build a
   // session from the refreshed candidate. The public stream URL/token is stable.
