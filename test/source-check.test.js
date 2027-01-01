@@ -142,14 +142,20 @@ test('a source whose stream does not play is disabled and re-enabled when one pl
   assert.ok(broken.probed > 0, 'and its candidate was probed');
   assert.equal(first.details['check-empty-test'].playable, 0);
   assert.match(first.details['check-empty-test'].error, /probe failed|no playable stream/);
+  // The verdict is written to config, not just kept in memory: the Search tab
+  // reads `enabled` from the registry, so a source that failed the check has
+  // to be switched OFF there (what the report asked for).
+  assert.equal(registry.listSources().find((s) => s.id === 'check-empty-test').enabled, false,
+    'a source without a playable stream is disabled in the registry');
+  assert.ok(config.getConfig().sources.disabled.includes('check-empty-test'),
+    'the disablement is persisted in config');
   const hitsAfterProbe = state.hits;
 
-  // Search skips it without asking the provider again, and says why.
+  // Search skips it without asking the provider again.
   const skipped = await searchOnly('check-empty-test');
   assert.deepEqual(skipped.results, []);
-  assert.equal(skipped.providerErrors.length, 1);
-  assert.match(skipped.providerErrors[0].error, /periodic source check found no playable stream/);
-  assert.equal(state.hits, hitsAfterProbe, 'an excluded source is not searched');
+  assert.deepEqual(skipped.providerErrors, [], 'a disabled source is not part of the search at all');
+  assert.equal(state.hits, hitsAfterProbe, 'a disabled source is not searched');
 
   // A source that returns no rows at all is no better: it stays out of Search
   // (it is already excluded, so the sweep does not report it as newly disabled).
@@ -166,6 +172,8 @@ test('a source whose stream does not play is disabled and re-enabled when one pl
   assert.deepEqual(second.reenabled, ['check-empty-test']);
   assert.equal(registry.healthOf('check-empty-test').autoDisabled, false);
   assert.equal(second.details['check-empty-test'].playable, 1);
+  assert.equal(registry.listSources().find((s) => s.id === 'check-empty-test').enabled, true,
+    'a playable stream enables the source again in the registry');
 
   const back = await searchOnly('check-empty-test');
   assert.equal(back.results.length, 1);
@@ -288,6 +296,33 @@ test('a disabled source is tested too: no playable stream leaves it disabled, on
 
   const back = await searchOnly('check-disabled-test');
   assert.equal(back.results.length, 1);
+});
+
+test('a failing test now switches the source off everywhere a search reads it', async (t) => {
+  await fakeSource(t, 'check-now-off-test');
+  stubVerify({ playable: false });
+  const result = await sourceCheck.checkNow({ sourceIds: ['check-now-off-test'] });
+  assert.deepEqual(result.disabled, ['check-now-off-test']);
+
+  // The registry list is what GET /api/sources (and so the Search tab chips and
+  // the dashboard) renders: the source has to read `enabled: false` there.
+  assert.equal(registry.listSources().find((s) => s.id === 'check-now-off-test').enabled, false);
+  assert.equal(registry.getSource('check-now-off-test').enabled, false);
+  assert.ok(config.getConfig().sources.disabled.includes('check-now-off-test'));
+
+  // With it out of the enabled set it is not part of a default search either.
+  const everything = await registry.searchAll('the movie', { includeMoviebox: false, detailed: true });
+  assert.ok(!everything.results.some((r) => r.sourceId === 'check-now-off-test'));
+  assert.ok(!everything.providerErrors.some((e) => e.sourceId === 'check-now-off-test'));
+
+  // Ticking it again (POST /sources/enabled) brings it back, and a passing
+  // check keeps it there.
+  registry.setSourcesEnabled(['check-now-off-test']);
+  assert.equal(registry.listSources().find((s) => s.id === 'check-now-off-test').enabled, true);
+  stubVerify({ playable: true });
+  const again = await sourceCheck.checkNow({ sourceIds: ['check-now-off-test'] });
+  assert.deepEqual(again.failed, []);
+  assert.equal(registry.listSources().find((s) => s.id === 'check-now-off-test').enabled, true);
 });
 
 test('a manual test of explicit sourceIds only probes those sources', async (t) => {

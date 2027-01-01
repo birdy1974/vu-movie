@@ -395,7 +395,9 @@ function renderSourceHealth() {
     host.innerHTML = state.sources.map((source) => {
       const health = source.health;
       const badge = !source.enabled
-        ? tag('disabled', 'warn')
+        ? (health?.autoDisabled
+          ? tag(`disabled by source check${health.message ? ` — ${health.message}` : ''}`, 'err')
+          : tag('disabled', 'warn'))
         : health?.autoDisabled
           ? tag(`auto-disabled${health.message ? ` — ${health.message}` : ''}`, 'err')
           : health?.ok === true ? tag(health.message || 'ok', 'ok')
@@ -482,11 +484,40 @@ async function loadSources() {
       ? [...new Set([...selected, ...enabledIds])]
       : [...new Set(selected)];
   }
+  // A source that was switched off (in config, or by the source check that
+  // just ran) must not stay ticked: the chip is drawn off and it is not sent
+  // to the search. Ticking it again is what switches it back on.
+  state.selectedSources = state.selectedSources.filter((id) => {
+    const source = sources.find((entry) => entry.id === id);
+    return Boolean(source) && !sourceIsOff(source);
+  });
   ui.search.sourceIds = currentIds;
   renderSourceChips();
   renderSourceHealth();
   renderBrowseLinks();
   renderMobileSourceLinks();
+  renderMobSourceChips();
+}
+
+/**
+ * A source counts as off — never searched, chip drawn hollow — when the config
+ * says so (a manual disable, or the source check that switched it off) or when
+ * the source check excluded it in this process (`health.autoDisabled`).
+ */
+function sourceIsOff(source) {
+  return source?.enabled === false || Boolean(source?.health?.autoDisabled);
+}
+
+/** The suffix a chip's tooltip carries: why this source is (not) usable. */
+function sourceStateNote(source) {
+  if (source?.health?.autoDisabled) return ' — disabled by source check (no playable stream)';
+  if (source?.enabled === false) return ' — disabled';
+  return source?.health?.ok === false ? ' — failing' : '';
+}
+
+/** How many sources are ticked *and* usable — what a search will actually ask. */
+function selectedSourceCount(sources, selected) {
+  return (sources || []).filter((source) => (selected || []).includes(source.id) && !sourceIsOff(source)).length;
 }
 
 function renderSourceChips() {
@@ -495,19 +526,18 @@ function renderSourceChips() {
   host.innerHTML = state.sources.map((source) => {
     const domains = sourceHomeEntries(source).map((entry) => entry.label).join(', ');
     const details = [source.notes, domains ? `Domains: ${domains}` : ''].filter(Boolean).join(' — ');
-    const stateNote = !source.enabled
-      ? ' — disabled'
-      : source.health?.autoDisabled ? ' — disabled by source check (no playable stream)'
-        : source.health?.ok === false ? ' — failing' : '';
+    const off = sourceIsOff(source);
+    const stateNote = sourceStateNote(source);
+    const on = state.selectedSources.includes(source.id) && !off;
     return `<span class="source-chip-option">
-      <span class="chip ${state.selectedSources.includes(source.id) ? 'on' : ''}${source.enabled ? '' : ' off'}" data-id="${escapeHtml(source.id)}" role="button" tabindex="0"
+      <span class="chip ${on ? 'on' : ''}${off ? ' off' : ''}" data-id="${escapeHtml(source.id)}" role="button" tabindex="0" aria-pressed="${on ? 'true' : 'false'}"
         title="${escapeHtml(details || source.name)}${stateNote}">
-        ${escapeHtml(source.name)}${source.mirrors?.length ? ` <small class="chip-count">+${source.mirrors.length}</small>` : ''}${source.enabled === false || source.health?.ok === false ? ' ⚠' : ''}</span>
+        ${escapeHtml(source.name)}${source.mirrors?.length ? ` <small class="chip-count">+${source.mirrors.length}</small>` : ''}${off || source.health?.ok === false ? ' ⚠' : ''}</span>
       ${sourceHomeOpenLink(source)}
     </span>`;
   }).join('') || '<span class="meta">no sources configured</span>';
   const count = $('#sources-count');
-  if (count) count.textContent = `${state.selectedSources.length}/${state.sources.length} selected`;
+  if (count) count.textContent = `${selectedSourceCount(state.sources, state.selectedSources)}/${state.sources.length} selected`;
 }
 
 /**
@@ -521,7 +551,7 @@ async function testSourcesNow(event) {
   if (!button || button.disabled) return;
   const chosen = state.selectedSources.length
     ? state.selectedSources
-    : state.sources.filter((source) => source.enabled).map((source) => source.id);
+    : state.sources.filter((source) => !sourceIsOff(source)).map((source) => source.id);
   if (!chosen.length) { toast('No sources to test', 'warn'); return; }
   const label = button.textContent;
   button.disabled = true;
@@ -3139,15 +3169,37 @@ function wireFind() {
   $('#btn-search-watchlist')?.addEventListener('click', () => openDiscoveryModal('find', 'watchlist'));
   $('#btn-search-test-now')?.addEventListener('click', testSourcesNow);
   $('#q')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') doSearch(); });
-  $('#btn-sources-all')?.addEventListener('click', () => { state.selectedSources = state.sources.map((source) => source.id); renderSourceChips(); saveSearchState(); });
+  $('#btn-sources-all')?.addEventListener('click', () => {
+    state.selectedSources = state.sources.filter((source) => !sourceIsOff(source)).map((source) => source.id);
+    renderSourceChips();
+    saveSearchState();
+  });
   $('#btn-sources-none')?.addEventListener('click', () => { state.selectedSources = []; renderSourceChips(); saveSearchState(); });
   $('#source-chips')?.addEventListener('click', (event) => {
     const chip = event.target.closest('.chip');
     if (!chip) return;
     const id = chip.dataset.id;
-    state.selectedSources = state.selectedSources.includes(id)
-      ? state.selectedSources.filter((value) => value !== id)
-      : [...state.selectedSources, id];
+    const source = state.sources.find((entry) => entry.id === id);
+    const wasOn = state.selectedSources.includes(id) && !sourceIsOff(source);
+    if (wasOn) {
+      state.selectedSources = state.selectedSources.filter((value) => value !== id);
+      renderSourceChips();
+      saveSearchState();
+      return;
+    }
+    // An off chip is ticked again by switching the source back on — asking for
+    // it in a search while leaving it disabled would silently search nothing.
+    if (sourceIsOff(source)) {
+      api('/api/sources/enabled', { method: 'POST', body: { sources: [{ id, enabled: true }] }, silent: true })
+        .then(() => {
+          state.selectedSources = [...new Set([...state.selectedSources, id])];
+          saveSearchState();
+          return loadSources();
+        })
+        .catch((error) => toast(`Could not enable ${source?.name || id}: ${error?.message || error}`, 'err'));
+      return;
+    }
+    state.selectedSources = [...new Set([...state.selectedSources, id])];
     renderSourceChips();
     saveSearchState();
   });
@@ -4840,9 +4892,9 @@ async function initMobile() {
     const { sources } = await api('/api/sources', { silent: true });
     if (sources?.length) {
       state.sources = sources;
-      if (!state.mobile.selectedSources.length) {
-        state.mobile.selectedSources = sources.filter((s) => s.enabled).map((s) => s.id);
-      }
+      state.mobile.selectedSources = state.mobile.selectedSources.length
+        ? state.mobile.selectedSources.filter((id) => !sourceIsOff(sources.find((s) => s.id === id)))
+        : sources.filter((s) => !sourceIsOff(s)).map((s) => s.id);
       renderMobSourceChips();
     }
   } catch {}
@@ -4855,9 +4907,9 @@ async function initMobile() {
   $('#mob-sources')?.addEventListener('change', () => {
     const v = $('#mob-sources')?.value;
     if (v === 'all') {
-      state.mobile.selectedSources = state.sources.map((s) => s.id);
+      state.mobile.selectedSources = state.sources.filter((s) => !sourceIsOff(s)).map((s) => s.id);
     } else if (v === 'enabled') {
-      state.mobile.selectedSources = state.sources.filter((s) => s.enabled).map((s) => s.id);
+      state.mobile.selectedSources = state.sources.filter((s) => !sourceIsOff(s)).map((s) => s.id);
     }
     // custom keeps current selection
     renderMobSourceChips();
@@ -4866,21 +4918,34 @@ async function initMobile() {
     const chip = event.target.closest('.chip');
     if (!chip || !chip.dataset.id) return;
     const id = chip.dataset.id;
+    const source = state.sources.find((entry) => entry.id === id);
     const cur = state.mobile.selectedSources || [];
-    state.mobile.selectedSources = cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id];
+    const wasOn = cur.includes(id) && !sourceIsOff(source);
+    if (!wasOn && sourceIsOff(source)) {
+      // Ticking an off source switches it back on (persisted), the same way
+      // the Search tab does — it cannot be searched while it is disabled.
+      api('/api/sources/enabled', { method: 'POST', body: { sources: [{ id, enabled: true }] }, silent: true })
+        .then(() => {
+          state.mobile.selectedSources = [...new Set([...cur, id])];
+          return loadSources();
+        })
+        .catch((error) => toast(`Could not enable ${source?.name || id}: ${error?.message || error}`, 'err'));
+      return;
+    }
+    state.mobile.selectedSources = wasOn ? cur.filter((x) => x !== id) : [...cur, id];
     // If user manually toggles, mark select as custom
     const sel = $('#mob-sources');
     if (sel) sel.value = 'custom';
     renderMobSourceChips();
   });
   $('#btn-mob-sources-all')?.addEventListener('click', () => {
-    state.mobile.selectedSources = state.sources.map((s) => s.id);
+    state.mobile.selectedSources = state.sources.filter((s) => !sourceIsOff(s)).map((s) => s.id);
     const sel = $('#mob-sources');
     if (sel) sel.value = 'all';
     renderMobSourceChips();
   });
   $('#btn-mob-sources-enabled')?.addEventListener('click', () => {
-    state.mobile.selectedSources = state.sources.filter((s) => s.enabled).map((s) => s.id);
+    state.mobile.selectedSources = state.sources.filter((s) => !sourceIsOff(s)).map((s) => s.id);
     const sel = $('#mob-sources');
     if (sel) sel.value = 'enabled';
     renderMobSourceChips();
@@ -5105,8 +5170,9 @@ function renderMobSourceChips() {
   host.innerHTML = sources.map((s) => {
     const domains = sourceHomeEntries(s).map((entry) => entry.label).join(', ');
     const details = [s.notes, domains ? `Domains: ${domains}` : ''].filter(Boolean).join(' — ');
+    const off = sourceIsOff(s);
     return `<span class="source-chip-option">
-      <span class="chip ${selected.includes(s.id) ? 'on' : ''}${s.enabled ? '' : ' off'}" data-id="${escapeHtml(s.id)}" role="button" tabindex="0" title="${escapeHtml(details || s.name)}${s.enabled ? '' : ' — disabled'}${s.health?.autoDisabled ? ' — disabled by source check (no results)' : ''}">${escapeHtml(s.name)}${s.mirrors?.length ? ` <small class="chip-count">+${s.mirrors.length}</small>` : ''}${s.enabled === false || s.health?.ok === false ? ' ⚠' : ''}</span>
+      <span class="chip ${selected.includes(s.id) && !off ? 'on' : ''}${off ? ' off' : ''}" data-id="${escapeHtml(s.id)}" role="button" tabindex="0" title="${escapeHtml(details || s.name)}${sourceStateNote(s)}">${escapeHtml(s.name)}${s.mirrors?.length ? ` <small class="chip-count">+${s.mirrors.length}</small>` : ''}${off || s.health?.ok === false ? ' ⚠' : ''}</span>
       ${sourceHomeOpenLink(s)}
     </span>`;
   }).join('');
@@ -5114,8 +5180,9 @@ function renderMobSourceChips() {
   // Sync the quick select
   const sel = $('#mob-sources');
   if (sel) {
-    if (selected.length === sources.length) sel.value = 'all';
-    else if (selected.length === sources.filter((x) => x.enabled).length && selected.every((id) => sources.find((x) => x.id === id)?.enabled)) sel.value = 'enabled';
+    const selectable = sources.filter((x) => !sourceIsOff(x));
+    if (selected.length === selectable.length && selectable.every((x) => selected.includes(x.id))) sel.value = 'all';
+    else if (selected.length === selectable.length && selected.every((id) => selectable.some((x) => x.id === id))) sel.value = 'enabled';
     else sel.value = 'custom';
   }
 }
