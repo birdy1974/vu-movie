@@ -83,7 +83,11 @@ permissions, Container Manager project import, firewall, where the data lives).
   `nippleflix.org` (18 recipes total). Flixer.gd and Flixer.su remain separate
   entries because an exact shared redirect destination could not be verified.
   The source selector is available on Mobile and Search; direct site links are
-  also in Mobile, Search → Open a source and Dashboard. A small external-link
+  also in Mobile, Search → Open a source and Dashboard. A source is switched on
+  or off in **one** place — `sources.disabled` in config — whatever does the
+  switching: clicking a source name (ticking a disabled one switches it back
+  on), **✓ enable all** / **✕ disable all** on the Search tab, and the source
+  check (scheduled or **🧪 Test now**). A small external-link
   control beside each Search/Mobile source chip opens that source's homepage.
   Custom recipes can
   be added in Settings → Sources. **MovieBox** uses its own signed REST client (the

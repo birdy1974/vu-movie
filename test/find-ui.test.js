@@ -818,3 +818,61 @@ test('a source the source check switched off is visibly off and no longer search
     'the re-enabled source is ticked again');
   assert.ok(JSON.parse(app.run('JSON.stringify(state.selectedSources)')).includes('bad'));
 });
+
+test('"enable all" / "disable all" on the Search tab write the same persisted source enablement as a chip click', async () => {
+  // The report: the Search tab buttons only changed the per-session tick, so
+  // "enable all" left the sources the source check had switched off out of the
+  // search and "disable all" was forgotten on the next page load. They have to
+  // be the same setting a source-name click, "Test now" and the schedule change
+  // — sources.disabled in config, through POST /api/sources/enabled.
+  let sources = [
+    { id: 'good', name: 'Good', home: 'https://good.example/', enabled: true, health: { ok: true } },
+    { id: 'bad', name: 'Bad', home: 'https://bad.example/', enabled: false, health: { ok: false, autoDisabled: true, message: 'no playable stream' } },
+  ];
+  const app = loadApp({
+    onFetch: (request) => {
+      if (request.url.startsWith('/api/sources/enabled')) {
+        const wanted = new Map((request.body?.sources || []).map((entry) => [entry.id, entry.enabled]));
+        sources = sources.map((s) => (wanted.has(s.id)
+          ? { ...s, enabled: wanted.get(s.id), health: wanted.get(s.id) ? { ok: true } : s.health }
+          : s));
+        return json({ ok: true, sources });
+      }
+      if (request.url.startsWith('/api/sources')) return json({ ok: true, sources });
+      if (request.url.startsWith('/api/find/search')) return json({ ok: true, results: [], providerErrors: [] });
+      return json({ ok: true });
+    },
+  });
+  await app.run('loadSources()');
+  app.run('wireFind()');
+  // The source check switched "bad" off: it is drawn off and is not ticked.
+  assert.match(app.el('#source-chips').innerHTML, /class="chip\s+off" data-id="bad"/);
+  assert.deepEqual(JSON.parse(app.run('JSON.stringify(state.selectedSources)')), ['good']);
+
+  // "✓ enable all" switches every source back on, for the search and in config.
+  fire(app.el('#btn-sources-all'), 'click');
+  await tick(); await tick(); await tick();
+  const enableAll = app.calls.find((call) => call.url === '/api/sources/enabled' && call.body.sources.every((entry) => entry.enabled));
+  assert.ok(enableAll, '"enable all" goes through POST /api/sources/enabled');
+  assert.deepEqual(enableAll.body.sources, [
+    { id: 'good', enabled: true }, { id: 'bad', enabled: true },
+  ], 'it flips every source in one request — the same call a chip click makes');
+  assert.match(app.el('#source-chips').innerHTML, /class="chip on" data-id="bad"/, '"bad" is ticked and usable again');
+  assert.deepEqual(JSON.parse(app.run('JSON.stringify(state.selectedSources)')), ['good', 'bad']);
+  const saved = JSON.parse(app.run("JSON.stringify(JSON.parse(localStorage.getItem('vu-movie.search-state.v2')))"));
+  assert.deepEqual(saved.sources, ['good', 'bad'], 'the ticked set is saved with both sources');
+
+  // "✕ disable all" switches them off in config, not merely unticked here.
+  app.calls.length = 0;
+  fire(app.el('#btn-sources-none'), 'click');
+  await tick(); await tick(); await tick();
+  const disableAll = app.calls.find((call) => call.url === '/api/sources/enabled' && call.body.sources.every((entry) => entry.enabled === false));
+  assert.ok(disableAll, '"disable all" goes through POST /api/sources/enabled too');
+  assert.deepEqual(disableAll.body.sources, [
+    { id: 'good', enabled: false }, { id: 'bad', enabled: false },
+  ]);
+  assert.deepEqual(JSON.parse(app.run('JSON.stringify(state.selectedSources)')), [],
+    'nothing is ticked after "disable all"');
+  assert.match(app.el('#source-chips').innerHTML, /class="chip\s+off" data-id="good"/,
+    'a disabled source is drawn off');
+});
