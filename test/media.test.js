@@ -1188,6 +1188,62 @@ test('parseHlsMaster keeps the separate audio renditions of each variant', () =>
   assert.equal(audioTrackFromRendition(null), null);
 });
 
+test('filterHlsMasterToVariant keeps a variant with no AUDIO= attribute sounding', () => {
+  // Field failure (Redflix-family series, "Trinity"): the master carries an
+  // AUDIO rendition, but its variants name only SUBTITLES= (the bridge-master
+  // shape parseHlsMaster already treats as "this audio is everyone's sound").
+  // The filter kept only the groups the chosen variant *named*, so it dropped
+  // the TYPE=AUDIO rendition and handed the relay a silent master: the stored
+  // probe had sound, ffmpeg mapped -map 0:a? to nothing, and the episode
+  // played picture-only while the source's own player had sound.
+  const base = 'https://cdn.example.com/hls/master.m3u8';
+  const chosenUrl = 'https://cdn.example.com/hls/1080/index.m3u8';
+  const master = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,CHANNELS="2",URI="audio/en.m3u8"',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs/en.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,SUBTITLES="subs",CODECS="avc1.640028,mp4a.40.2"',
+    '1080/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720,SUBTITLES="subs",CODECS="avc1.640028,mp4a.40.2"',
+    '720/index.m3u8',
+    '',
+  ].join('\n');
+
+  // The parser's view: the variant that names no AUDIO group owns the master's
+  // audio renditions.
+  assert.deepEqual(parseHlsMaster(master, base)[0].audios.map((a) => a.url), ['https://cdn.example.com/hls/audio/en.m3u8']);
+
+  const filtered = filterHlsMasterToVariant(master, base, chosenUrl);
+  assert.ok(filtered, 'the chosen variant is in the master');
+  assert.equal((filtered.match(/#EXT-X-STREAM-INF/g) || []).length, 1, 'exactly one variant survives');
+  assert.ok(/TYPE=AUDIO/.test(filtered), 'the audio rendition survives: the stream keeps its sound');
+  assert.ok(/TYPE=SUBTITLES/.test(filtered), 'the subtitle group the variant names also survives');
+  assert.ok(!filtered.includes('720/index.m3u8'), 'the unchosen variant is gone');
+  // The filtered master still resolves to a variant with sound.
+  const reparsed = parseHlsMaster(filtered, base);
+  assert.equal(reparsed.length, 1);
+  assert.deepEqual(reparsed[0].audios.map((a) => a.url), ['https://cdn.example.com/hls/audio/en.m3u8']);
+  assert.equal(reparsed[0].subtitles.length, 1, 'and the subtitles it named');
+
+  // A variant that *does* name an audio group keeps only its own group (the
+  // existing contract above), and a variant naming AUDIO but no SUBTITLES keeps
+  // the master's subtitle renditions the parser attached to it.
+  const mixed = [
+    '#EXTM3U',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-a",NAME="A",URI="audio/a.m3u8"',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud-b",NAME="B",URI="audio/b.m3u8"',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="S",URI="subs/s.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,AUDIO="aud-a"',
+    '1080/index.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720,AUDIO="aud-b"',
+    '720/index.m3u8',
+  ].join('\n');
+  const onlyOwnAudio = filterHlsMasterToVariant(mixed, base, chosenUrl);
+  assert.ok(onlyOwnAudio.includes('GROUP-ID="aud-a"'), 'its own audio group stays');
+  assert.ok(!onlyOwnAudio.includes('GROUP-ID="aud-b"'), 'the other audio group is dropped');
+  assert.ok(onlyOwnAudio.includes('GROUP-ID="subs"'), 'the unnamed subtitle group stays: the parser attaches it to every variant');
+});
+
 test('filterHlsMasterToVariant keeps the chosen variant and its audio group only', () => {
   const master = [
     '#EXTM3U',
