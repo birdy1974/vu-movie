@@ -13,7 +13,10 @@
  *
  * A verified stream → the source is enabled (a disabled one is switched back
  * on in config); no playable stream → the source is disabled (an enabled one
- * leaves Search until a later check proves it again). Sources in
+ * is switched off in config and leaves Search until a later check proves it
+ * again). Both verdicts are persisted, one config rewrite per sweep: the
+ * Search tab reads `enabled` from the registry, so a source that failed the
+ * check must show up there as off, not merely be skipped. Sources in
  * circuit-breaker cooldown are the only ones skipped by a sweep.
  *
  * The exclusion itself lives in the registry's health bookkeeping
@@ -122,6 +125,7 @@ export async function checkNow({ sourceId = null, sourceIds = null } = {}) {
       if (s.enabled) enabledBefore.add(s.id);
     }
     const toEnable = [];
+    const toDisable = [];
     const probe = async (id) => {
       if (!manual && registry.isSourceCoolingDown(id)) {
         result.coolingDown.push(id);
@@ -153,6 +157,8 @@ export async function checkNow({ sourceId = null, sourceIds = null } = {}) {
           log.warn('scraper', `source check: ${id} still delivers no playable stream — stays disabled`, { error: outcome.error || undefined });
         } else {
           registry.setSourceAutoDisabled(id, true);
+          // MovieBox is not a registry recipe: it has no config entry to flip.
+          if (id !== 'moviebox') toDisable.push(id);
           if (!wasAutoDisabled) result.disabled.push(id);
           log.warn('scraper', `source check: ${id} delivered no playable stream — out of Search until it does`, { error: outcome.error || undefined });
         }
@@ -166,10 +172,16 @@ export async function checkNow({ sourceId = null, sourceIds = null } = {}) {
         await probe(id);
       }
     }));
-    if (toEnable.length) {
-      // Disabled sources that answered are switched back on in config.
-      registry.setSourcesEnabled([...enabledBefore, ...toEnable]);
-      log.info('scraper', `source check: re-enabled in config: ${toEnable.join(',')}`);
+    if (toEnable.length || toDisable.length) {
+      // Both verdicts land in one config rewrite: the sources that answered are
+      // switched back on, the ones that delivered nothing are switched off —
+      // that is what the Search tab shows as enabled/disabled.
+      const enabledAfter = new Set(enabledBefore);
+      for (const id of toEnable) enabledAfter.add(id);
+      for (const id of toDisable) enabledAfter.delete(id);
+      registry.setSourcesEnabled([...enabledAfter]);
+      if (toEnable.length) log.info('scraper', `source check: re-enabled in config: ${toEnable.join(',')}`);
+      if (toDisable.length) log.info('scraper', `source check: disabled in config: ${toDisable.join(',')}`);
     }
     result.durationMs = Date.now() - startedAt;
     state.lastRunAt = new Date().toISOString();

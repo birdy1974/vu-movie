@@ -252,6 +252,33 @@ router.post('/removals/:eventId/forget', wrap(async (req, res) => {
 }));
 
 /**
+ * Put a removed title back in the playlist: its item returns, the title stops
+ * being hidden from Search, and the history record stays (marked forgotten).
+ * Answers 404 when the stream itself is gone — that title needs a new resolve
+ * from Search, not a restore.
+ */
+router.post('/removals/:eventId/restore', wrap(async (req, res) => {
+  const event = history.listRemovals().find((entry) => entry.eventId === String(req.params.eventId));
+  if (!event) return res.status(404).json({ ok: false, error: 'no such removal' });
+  const stream = event.streamId ? await store.getStream(event.streamId) : null;
+  if (!stream) {
+    return res.status(404).json({
+      ok: false,
+      error: `the stream of "${event.title}" no longer exists — search for the title and add it again`,
+    });
+  }
+  history.forgetRemoval(event.eventId);
+  const result = await playlist.addItems([stream.id], { skipDuplicates: true });
+  log.info('playlist', `removed title "${event.title}" is back in the playlist`, { streamId: stream.id });
+  const baseUrl = baseUrlFrom(req);
+  res.json({
+    ok: true, restored: result.added > 0, streamId: stream.id,
+    items: (await playlist.entries({ baseUrl })).map((entry) => publicItem(entry, baseUrl)),
+    ...storageMeta(),
+  });
+}));
+
+/**
  * The play records the relay wrote (one per session: play head vs length),
  * newest first, plus the per-title viewing summaries. Only what flows
  * through the relay is measured — see playlist/history.js for the limits.

@@ -739,3 +739,82 @@ test('expanding an HLS master keeps the master URL for separate-audio variants',
   assert.equal(payload.variantUrl, 'https://cdn.example/hls/1080/index.m3u8');
   assert.equal(payload.audioRenditions[0].name, 'Dutch');
 });
+
+test('a source the source check switched off is visibly off and no longer searched', async () => {
+  // The report: after "Test now" the failing source still looked enabled in
+  // the Search tab. It has to read as off, drop out of the ticked set, and stay
+  // out of the query the search sends — until the operator ticks it again.
+  let sources = [
+    { id: 'good', name: 'Good', home: 'https://good.example/', enabled: true },
+    { id: 'bad', name: 'Bad', home: 'https://bad.example/', enabled: true },
+  ];
+  const searches = [];
+  const app = loadApp({
+    onFetch: (request) => {
+      if (request.url.startsWith('/api/sources/check-now')) {
+        sources = [
+          { id: 'good', name: 'Good', home: 'https://good.example/', enabled: true, health: { ok: true } },
+          {
+            id: 'bad', name: 'Bad', home: 'https://bad.example/', enabled: false,
+            health: { ok: false, autoDisabled: true, message: 'probe failed' },
+          },
+        ];
+        return json({
+          ok: true,
+          result: { checked: ['good', 'bad'], disabled: ['bad'], failed: [{ sourceId: 'bad', error: 'probe failed' }] },
+          sources,
+        });
+      }
+      if (request.url.startsWith('/api/sources/enabled')) {
+        const on = request.body.sources[0].enabled;
+        sources = sources.map((s) => (s.id === request.body.sources[0].id
+          ? { ...s, enabled: on, health: on ? { ok: true } : s.health }
+          : s));
+        return json({ ok: true, sources });
+      }
+      if (request.url.startsWith('/api/sources')) return json({ ok: true, sources });
+      if (request.url.startsWith('/api/find/search')) {
+        searches.push(request.url);
+        return json({ ok: true, results: [], providerErrors: [] });
+      }
+      return json({ ok: true });
+    },
+  });
+  await app.run('loadSources()');
+  app.run('wireFind()');
+  app.run("state.selectedSources = ['good', 'bad']; renderSourceChips();");
+  assert.match(app.el('#source-chips').innerHTML, /class="chip on" data-id="good"/);
+
+  await app.run("testSourcesNow({ currentTarget: { disabled: false, textContent: 'Test now' } })");
+
+  const chips = app.el('#source-chips').innerHTML;
+  const bad = chips.match(/<span class="chip([^"]*)" data-id="bad"[^>]*title="([^"]*)"/);
+  assert.ok(bad, 'the failing source is still listed');
+  assert.match(bad[1], /\boff\b/, 'it is drawn as off, not ticked on');
+  assert.doesNotMatch(bad[1], /\bon\b/, 'the tick is gone');
+  assert.match(bad[2], /disabled by source check \(no playable stream\)/);
+  assert.match(chips, /class="chip on" data-id="good"/, 'a passing source stays ticked');
+  assert.deepEqual(JSON.parse(app.run('JSON.stringify(state.selectedSources)')), ['good'],
+    'the failing source is no longer ticked');
+
+  // And it is not in the source list the next search asks for.
+  app.el('#q').value = 'one battle after another';
+  await app.run('doSearch()');
+  assert.ok(searches.length >= 1, 'the search went out');
+  for (const url of searches) {
+    assert.match(url, /sources=good(?:&|$)/);
+    assert.doesNotMatch(url, /bad/);
+  }
+
+  // Ticking it again asks the server to switch it back on (it cannot be
+  // searched while it is disabled), and it is ticked once it is enabled.
+  const badChip = { dataset: { id: 'bad' }, closest: () => badChip };
+  fire(app.el('#source-chips'), 'click', badChip);
+  await tick(); await tick(); await tick();
+  assert.ok(app.calls.some((call) => call.url === '/api/sources/enabled'
+    && call.body?.sources?.[0]?.id === 'bad' && call.body.sources[0].enabled === true),
+  'ticking an off source switches it back on (persisted)');
+  assert.match(app.el('#source-chips').innerHTML, /class="chip on" data-id="bad"/,
+    'the re-enabled source is ticked again');
+  assert.ok(JSON.parse(app.run('JSON.stringify(state.selectedSources)')).includes('bad'));
+});

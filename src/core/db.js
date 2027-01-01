@@ -54,6 +54,19 @@ export function dbState() {
 }
 
 /**
+ * The stream store cannot see the real library right now: Postgres was
+ * configured but could not be reached (or the last query failed), so reads
+ * answer from an in-memory map that only holds this run's writes.
+ *
+ * Callers that DELETE data based on what they read must treat that as "no
+ * answer" rather than "no records": the playlist used to empty itself the
+ * moment a Postgres-backed install started with the database unreachable.
+ */
+export function storeDegraded() {
+  return state === 'memory' && Boolean(lastError);
+}
+
+/**
  * The in-memory mirror of api_cache is written on EVERY cacheSet (also in
  * Postgres mode, as the fallback read path), but entries were only ever
  * removed when the same key was read again after its TTL — so the map grew
@@ -301,15 +314,19 @@ export const repo = {
 
   async listStreams(limit = 200, offset = 0) {
     if (pool) {
-      const res = await query('select * from streams order by created_at desc limit $1 offset $2', [limit, offset]).catch(() => null);
-      if (res) {
-        return res.rows.map((r) => ({
-          ...r,
-          upstream: parseJson(r.upstream, {}),
-          profile: parseJson(r.profile, {}),
-          payload: parseJson(r.payload, {}),
-        }));
-      }
+      // A failing query must NOT fall back to the in-memory map: with Postgres
+      // configured that map only holds what this process wrote since it
+      // started, so an empty fallback reads as "the library is empty" — and
+      // every caller that reconciles against the listing then deletes data
+      // (the playlist dropped every item and recorded each as removed). Let
+      // the error travel; callers decide what a degraded store means.
+      const res = await query('select * from streams order by created_at desc limit $1 offset $2', [limit, offset]);
+      return res.rows.map((r) => ({
+        ...r,
+        upstream: parseJson(r.upstream, {}),
+        profile: parseJson(r.profile, {}),
+        payload: parseJson(r.payload, {}),
+      }));
     }
     return [...mem.streams.values()]
       .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)))

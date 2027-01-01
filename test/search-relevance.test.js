@@ -139,6 +139,41 @@ test('searchAll reports each provider as it answers and trims API padding', asyn
   assert.ok(outcome.results.every((r) => /runner/i.test(r.title)));
 });
 
+test('the 60-row cap never drops a title the query names', async () => {
+  const { capMergedResults } = registry;
+  // 60+ alphabetically earlier rows (API padding) and the requested title last.
+  const padding = Array.from({ length: 70 }, (_, i) => ({
+    title: `A Complete Unknown ${i}`, year: 2020, kind: 'movie', sourceId: `pad-${i}`, url: `u${i}`,
+  }));
+  const target = { title: 'One Battle After Another', year: 2025, kind: 'movie', sourceId: 'vidbox', url: 'obaa' };
+  const sorted = registry.sortResultsForDisplay([...padding, target]);
+  assert.equal(sorted.at(-1).title, 'One Battle After Another', 'the target sorts last alphabetically');
+  const capped = capMergedResults(sorted, 'One Battle After Another');
+  assert.equal(capped.length, 60);
+  assert.ok(capped.some((r) => r.title === 'One Battle After Another'),
+    'a title that matches the query survives the cap even when it sorts last');
+  // A partial match outranks an unrelated row that sorts before both.
+  const partial = Array.from({ length: 70 }, (_, i) => ({
+    title: `Aaa Filler ${i}`, year: 2020, kind: 'movie', sourceId: `fill-${i}`, url: `f${i}`,
+  }));
+  const nearMiss = { title: 'One Battle', year: 2025, kind: 'movie', sourceId: 'vidbox', url: 'partial' };
+  const exact = { title: 'One Battle After Another', year: 2025, kind: 'movie', sourceId: 'vidbox', url: 'exact' };
+  const sortedMixed = registry.sortResultsForDisplay([...partial, nearMiss, exact]);
+  const mixed = capMergedResults(sortedMixed, 'One Battle After Another');
+  assert.ok(mixed.some((r) => r.url === 'exact'), 'the exact title survives');
+  assert.ok(mixed.some((r) => r.url === 'partial'), 'so does a title that shares most of the query');
+  // Display order is preserved, so a title's rows stay next to each other.
+  const displayOrder = sortedMixed.map((r) => r.url);
+  assert.deepEqual(mixed.map((r) => r.url), mixed.map((r) => r.url).slice()
+    .sort((a, b) => displayOrder.indexOf(a) - displayOrder.indexOf(b)));
+  // A short list is returned untouched.
+  assert.equal(capMergedResults(sorted.slice(0, 5), 'anything').length, 5);
+  // A query that matches nothing keeps the plain alphabetical cut.
+  const noHit = capMergedResults(sorted, 'zzzz unheard of');
+  assert.equal(noHit.length, 60);
+  assert.equal(noHit.at(-1).title, sorted[59].title);
+});
+
 test('the streaming search endpoint sends a source event per provider and a final merged answer', async (t) => {
   const app = express();
   app.use('/api', apiRouter);

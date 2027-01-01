@@ -24,7 +24,7 @@ import {
 } from '../core/media.js';
 import { request, resolveUrl } from './http.js';
 import { normalizeSearchMetadata } from './metadata.js';
-import { trimUnrelatedResults } from './search-relevance.js';
+import { trimUnrelatedResults, coversQuery, termCoverage, queryTerms } from './search-relevance.js';
 import * as browser from './browser.js';
 import * as moviebox from './moviebox.js';
 import { diagnoseReachability } from './diagnostics.js';
@@ -866,8 +866,39 @@ export async function searchAll(query, {
     withPosters, withoutPosters: deduped.length - withPosters,
     providerErrors: providerErrors.length,
   });
-  const limitedResults = deduped.slice(0, 60);
+  const limitedResults = capMergedResults(deduped, query);
   return detailed ? { results: limitedResults, providerErrors } : limitedResults;
+}
+
+/** How many merged rows a search hands to the UI. */
+export const MAX_MERGED_RESULTS = 60;
+
+/**
+ * Cut the merged list to `MAX_MERGED_RESULTS` without losing the titles the
+ * user actually asked for.
+ *
+ * The list is sorted alphabetically (grouped per title), so a plain
+ * `slice(0, 60)` drops whatever sorts last: a provider that pads its answer
+ * with unrelated catalogue rows can push the one title the query names past
+ * the cap — the movie then "is not found" although a source did return it.
+ * Rows are therefore ranked by how much of the query their title covers: the
+ * exact match first, then the partial ones (a site's search page may return
+ * titles sharing only a word or two), and only then the unrelated rows — each
+ * tier in display order, the whole answer still grouped per title.
+ */
+export function capMergedResults(sorted, query, limit = MAX_MERGED_RESULTS) {
+  if (sorted.length <= limit) return sorted;
+  const terms = queryTerms(query);
+  const scored = sorted.map((result, index) => {
+    const coverage = termCoverage(terms, `${result.title || ''} ${result.originalTitle || ''}`);
+    return { result, index, coverage };
+  });
+  const tier = (entry) => (entry.coverage >= 1 ? 0 : coversQuery(terms, entry.result.title || '') ? 1 : 2);
+  const ranked = [...scored].sort((a, b) => tier(a) - tier(b) || b.coverage - a.coverage || a.index - b.index);
+  const kept = ranked.slice(0, limit);
+  if (kept.every((entry) => tier(entry) === 2)) return sorted.slice(0, limit);
+  // Back into display order so a title's rows stay adjacent on screen.
+  return kept.sort((a, b) => a.index - b.index).map((entry) => entry.result);
 }
 
 function dedupeResults(list) {
