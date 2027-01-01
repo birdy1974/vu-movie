@@ -3162,6 +3162,39 @@ async function doResolveFromUrl() {
 
 /* ---------------- find wiring ---------------- */
 
+/**
+ * "✓ enable all" / "✕ disable all" on the Search tab. These switch every
+ * source on or off the same way the source check (scheduled and "Test now")
+ * and a click on a source name do: the enablement is persisted in config
+ * (`POST /api/sources/enabled`), not just a per-session tick. Otherwise
+ * "enable all" left the sources the check had switched off out of the search
+ * and "disable all" only unticked them for this page load.
+ */
+async function setEverySourceEnabled(enabled) {
+  const ids = state.sources.map((source) => source.id);
+  if (!ids.length) {
+    toast('No sources to change', 'warn');
+    return;
+  }
+  try {
+    const data = await api('/api/sources/enabled', {
+      method: 'POST',
+      body: { sources: ids.map((id) => ({ id, enabled })) },
+    });
+    // The server answers the reloaded source list — tick the ones now enabled.
+    if (Array.isArray(data?.sources)) state.sources = data.sources;
+    else await loadSources();
+    state.selectedSources = state.sources.filter((source) => !sourceIsOff(source)).map((source) => source.id);
+    saveSearchState();
+    renderSourceChips();
+    renderSourceHealth();
+    renderMobSourceChips();
+    toast(enabled ? 'Every source is enabled for Search' : 'Every source is disabled for Search', 'ok', 2500);
+  } catch (error) {
+    toast(`Could not ${enabled ? 'enable' : 'disable'} the sources: ${error?.message || error}`, 'err');
+  }
+}
+
 function wireFind() {
   $$('#find-tabs button').forEach((button) => button.addEventListener('click', () => setFindTab(button.dataset.t)));
   $('#btn-search')?.addEventListener('click', doSearch);
@@ -3169,12 +3202,8 @@ function wireFind() {
   $('#btn-search-watchlist')?.addEventListener('click', () => openDiscoveryModal('find', 'watchlist'));
   $('#btn-search-test-now')?.addEventListener('click', testSourcesNow);
   $('#q')?.addEventListener('keydown', (event) => { if (event.key === 'Enter') doSearch(); });
-  $('#btn-sources-all')?.addEventListener('click', () => {
-    state.selectedSources = state.sources.filter((source) => !sourceIsOff(source)).map((source) => source.id);
-    renderSourceChips();
-    saveSearchState();
-  });
-  $('#btn-sources-none')?.addEventListener('click', () => { state.selectedSources = []; renderSourceChips(); saveSearchState(); });
+  $('#btn-sources-all')?.addEventListener('click', () => setEverySourceEnabled(true));
+  $('#btn-sources-none')?.addEventListener('click', () => setEverySourceEnabled(false));
   $('#source-chips')?.addEventListener('click', (event) => {
     const chip = event.target.closest('.chip');
     if (!chip) return;
@@ -4938,10 +4967,14 @@ async function initMobile() {
     if (sel) sel.value = 'custom';
     renderMobSourceChips();
   });
-  $('#btn-mob-sources-all')?.addEventListener('click', () => {
+  // "✓ all" switches every source back on (persisted, the same call the Search
+  // tab and the source check use) and ticks them all; "enabled only" just
+  // ticks the sources that are on right now — it does not switch any on.
+  $('#btn-mob-sources-all')?.addEventListener('click', async () => {
+    await setEverySourceEnabled(true);
     state.mobile.selectedSources = state.sources.filter((s) => !sourceIsOff(s)).map((s) => s.id);
     const sel = $('#mob-sources');
-    if (sel) sel.value = 'all';
+    if (sel) sel.value = 'enabled';
     renderMobSourceChips();
   });
   $('#btn-mob-sources-enabled')?.addEventListener('click', () => {
