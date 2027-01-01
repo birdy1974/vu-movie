@@ -878,6 +878,16 @@ router.post('/find/resolve', wrap(async (req, res) => {
         // resolver captured. Sending names alone made every stored stream carry
         // `['Referer','User-Agent']`, which reached ffmpeg as `0: Referer`.
         headers: c.headers || {},
+        // HLS master bookkeeping: an HLS master whose sound lives in separate
+        // `#EXT-X-MEDIA` audio renditions must stay the upstream (its variant
+        // media playlist carries picture only). The expanded variants usually
+        // carry `audios` themselves, but a candidate whose renditions live on
+        // the top-level fields would otherwise reach POST /api/streams without
+        // them and be stored as the silent variant.
+        masterUrl: c.masterUrl || null,
+        variantUrl: c.variantUrl || null,
+        audios: c.audios || null,
+        audioRenditions: c.audioRenditions || c.audios || null,
         variants: c.variants || null,
       })),
       timeline: resolved.timeline,

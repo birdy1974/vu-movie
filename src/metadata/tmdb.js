@@ -91,7 +91,20 @@ export async function searchTMDB({ title, year, type = 'movie', imdbId = null, t
     if (kind === 'tv') params.first_air_date_year = year;
     else params.year = year;
   }
-  const data = await tmdbFetch(searchPath, params, signal);
+  let data = await tmdbFetch(searchPath, params, signal);
+  // TMDB filters `first_air_date_year` / `year` strictly, and a series' year is
+  // often the year of the season or episode (or the release year a source
+  // listed), not the show's first-air year — so the exact filter returns
+  // nothing for a show that is plainly in the catalogue. Retry once without
+  // it before declaring "no match": the caller still validates title (and the
+  // ±1 year tolerance in matchesTitle), so this cannot invent a wrong show.
+  if (year && !(data.results || []).length) {
+    const relaxed = { ...params };
+    delete relaxed.year;
+    delete relaxed.first_air_date_year;
+    log.debug('metadata', `TMDB ${searchPath} returned nothing for ${year} — retrying without the year filter`, { title });
+    data = await tmdbFetch(searchPath, relaxed, signal);
+  }
   const results = (data.results || []).slice(0, 5).map((r) => normalizeSearchResult(r, kind));
   return { results, source: 'search' };
 }

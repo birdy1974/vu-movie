@@ -1164,3 +1164,69 @@ test('hls proxy filters the master to the chosen rendition — with its audio gr
     proxy.server.close();
   }
 });
+
+test('hls proxy keeps the audio rendition of a bridge master whose variant names only SUBTITLES', async () => {
+  // Field failure (Redflix-family series "Trinity"): the master has an AUDIO
+  // rendition that no variant references with AUDIO= — the variant names only
+  // its SUBTITLES group (the bridge shape parseHlsMaster treats as "this sound
+  // belongs to every variant"). The filtered master the proxy handed ffmpeg
+  // dropped the TYPE=AUDIO line, so `-map 0:a?` mapped nothing and the episode
+  // played picture-only although the source stream had sound.
+  const seg = pseudoBytes(2048, 81);
+  const audioSeg = pseudoBytes(1024, 82);
+  const files = new Map();
+  const cdn = await startTruncatingCdn(files);
+  const root = `http://127.0.0.1:${cdn.port}/hls/bridge`;
+  const masterText = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="English",LANGUAGE="en",DEFAULT=YES,AUTOSELECT=YES,URI="audio.m3u8"',
+    '#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="English",LANGUAGE="en",URI="subs.m3u8"',
+    '#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1920x1080,SUBTITLES="subs"',
+    '1080.m3u8',
+    '#EXT-X-STREAM-INF:BANDWIDTH=2200000,RESOLUTION=1280x720,SUBTITLES="subs"',
+    '720.m3u8',
+    '',
+  ].join('\n');
+  const mediaFor = (segment) => [
+    '#EXTM3U', '#EXT-X-VERSION:7', '#EXT-X-TARGETDURATION:10',
+    '#EXTINF:9.0,', segment, '#EXT-X-ENDLIST', '',
+  ].join('\n');
+  files.set('/hls/bridge/master.m3u8', { buf: Buffer.from(masterText), type: HLS_MIME });
+  files.set('/hls/bridge/1080.m3u8', { buf: Buffer.from(mediaFor('seg1080.m4s')), type: HLS_MIME });
+  files.set('/hls/bridge/720.m3u8', { buf: Buffer.from(mediaFor('seg720.m4s')), type: HLS_MIME });
+  files.set('/hls/bridge/audio.m3u8', { buf: Buffer.from(mediaFor('audio-seg.m4s')), type: HLS_MIME });
+  files.set('/hls/bridge/subs.m3u8', { buf: Buffer.from(mediaFor('subs-seg.m4s')), type: HLS_MIME });
+  files.set('/hls/bridge/seg1080.m4s', { buf: seg, type: 'video/mp4' });
+  files.set('/hls/bridge/seg720.m4s', { buf: seg, type: 'video/mp4' });
+  files.set('/hls/bridge/audio-seg.m4s', { buf: audioSeg, type: 'audio/mp4' });
+  files.set('/hls/bridge/subs-seg.m4s', { buf: audioSeg, type: 'text/vtt' });
+
+  const proxy = await startProxyApp();
+  const session = await createUpstreamProxy({
+    streamId: 'test-hls-bridge-master-audio',
+    url: `${root}/master.m3u8`,
+    headers: {},
+    kind: 'hls',
+    baseOverride: proxy.base,
+    variantUrl: `${root}/720.m3u8`,
+  });
+  try {
+    const rootRes = await get(session.inputUrl);
+    assert.equal(rootRes.status, 200);
+    const text = rootRes.body.toString('utf8');
+    assert.equal((text.match(/#EXT-X-STREAM-INF/g) || []).length, 1, 'one variant survives the filter');
+    assert.ok(text.includes('TYPE=AUDIO'), 'the audio rendition survives: the stream keeps its sound');
+    assert.ok(text.includes('TYPE=SUBTITLES'), 'the subtitle group the variant names survives');
+    const audioLine = text.split(/\r?\n/).find((line) => line.includes('TYPE=AUDIO'));
+    const audioUri = /URI="([^"]+)"/.exec(audioLine)[1];
+    const audioPlaylist = await get(audioUri);
+    const audioSegUrl = audioPlaylist.body.toString('utf8').split(/\r?\n/).find((line) => line && !line.startsWith('#'));
+    const audioSegRes = await get(audioSegUrl);
+    assert.ok(audioSegRes.body.equals(audioSeg), 'the audio rendition is reachable through the proxy');
+  } finally {
+    closeUpstreamProxy(session, 'test done');
+    cdn.server.close();
+    proxy.server.close();
+  }
+});

@@ -14,6 +14,12 @@ except ImportError:
 from enigma import eTimer
 from Plugins.Plugin import PluginDescriptor
 
+# Bumped whenever this helper's contract with the app changes (see epg.js
+# HELPER_VERSION). It is reported in the status JSON: a helper left running in
+# memory after an Enigma2 update is the stale one, and it rejects data the
+# newer sender considers valid — reporting the version lets the app say so
+# instead of showing a bare "Invalid vu-movie bouquet name in EPG data.".
+HELPER_VERSION = 2
 DIR = '/etc/epgimport'
 SOURCE = 'vu-movie plot information'
 REQUEST = os.path.join(DIR, 'vumovie.request.json')
@@ -89,7 +95,7 @@ def validate_bouquets(data):
         # loader never promotes them into bouquets.tv); main bouquets are
         # userbouquet.*. Both are ours when the manifest lists them.
         if not name.startswith(('userbouquet.', 'subbouquet.')) or '/' in name or not name.endswith('.tv'):
-            raise RuntimeError('Invalid vu-movie bouquet name in EPG data.')
+            raise RuntimeError('Invalid vu-movie bouquet name in EPG data: %r (helper v%d). If the app is newer than this helper, restart the Enigma2 GUI so the uploaded helper is loaded.' % (name, HELPER_VERSION))
     own = dict((epg_identity(item['ref']), item['ref']) for item in data['items'])
     if None in own or len(own) != len(data['items']):
         raise RuntimeError('Duplicate or invalid vu-movie EPG identities.')
@@ -217,7 +223,7 @@ class Bridge(object):
         atomic_write(MESSAGE_ACK, json.dumps({'id': message_id, 'at': int(time.time()), 'shown': shown}))
 
     def report(self, request_id, state, message, count=None):
-        result = {'requestId': request_id, 'state': state, 'message': message, 'heartbeat': int(time.time() * 1000)}
+        result = {'requestId': request_id, 'state': state, 'message': message, 'heartbeat': int(time.time() * 1000), 'helperVersion': HELPER_VERSION}
         if self.completed_day is not None and request_id == self.completed:
             result['importDay'] = self.completed_day
         if count is not None:

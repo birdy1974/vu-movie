@@ -1698,6 +1698,23 @@ export function filterHlsMasterToVariant(text, baseUrl = '', variantUrl = '') {
     || parsed.find((v) => pathOf(v.url) === pathOf(wanted));
   if (!chosen) return null;
   const keepGroups = new Set([chosen.audioGroup, chosen.subtitleGroup, chosen.videoGroup].filter(Boolean));
+  // A rendition is kept when its group is named by the chosen variant —
+  // EXCEPT the two cases parseHlsMaster() already treats as "the master's
+  // sound/captions belong to every variant because the variant names no such
+  // group": a variant with no AUDIO= attribute keeps every audio rendition
+  // (and one with no SUBTITLES= keeps every subtitle rendition). Dropping
+  // those lines here made the relay's filtered master silent: a variant that
+  // names only SUBTITLES= (or any other group) lost the AUDIO renditions the
+  // stored probe had counted as its sound, `-map 0:a?` mapped nothing and the
+  // title played picture-only. Field failure: Redflix-family series episodes
+  // ("Trinity") — the source stream had sound, the app's did not.
+  const keepRendition = (type, groupId) => {
+    if (type === 'AUDIO') return chosen.audioGroup ? groupId === chosen.audioGroup : true;
+    if (type === 'SUBTITLES') return chosen.subtitleGroup ? groupId === chosen.subtitleGroup : true;
+    if (type === 'CLOSED-CAPTIONS') return true;
+    if (!keepGroups.size) return true;
+    return Boolean(groupId) && keepGroups.has(groupId);
+  };
   const lines = String(text).split(/\r?\n/);
   const out = [];
   let keepNextUri = false;
@@ -1718,7 +1735,7 @@ export function filterHlsMasterToVariant(text, baseUrl = '', variantUrl = '') {
       // Unreferenced renditions of the *other* groups go; the chosen
       // variant's groups stay, and when the variant names no group at all
       // every rendition stays (the bridge-master shape above).
-      if (keepGroups.size && type !== 'CLOSED-CAPTIONS' && !keepGroups.has(attrs['GROUP-ID'])) continue;
+      if (!keepRendition(type, attrs['GROUP-ID'])) continue;
       out.push(raw);
       continue;
     }
