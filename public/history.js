@@ -90,6 +90,11 @@ const VMHistory = (() => {
       row.state === 'removed' && !row.removal?.forgotten
         ? `<button type="button" class="btn sm ghost" data-hist-forget="${escapeHtml(row.key)}" title="show this title in Search and Discover again (the history record stays)">👁 show in search</button>`
         : '',
+      // A removed title whose stream still exists can go straight back into the
+      // playlist — one click instead of searching for it again.
+      row.state === 'removed' && row.streamId
+        ? `<button type="button" class="btn sm ghost" data-hist-restore="${escapeHtml(row.key)}" title="put this title back in the playlist (its stream still exists)">↩ put back</button>`
+        : '',
       row.state === 'in-playlist' ? `<button type="button" class="btn sm ghost" data-hist-playlist title="open the Playlist tab">☰ playlist</button>` : '',
     ].filter(Boolean).join('');
     return `<article class="hist-row" data-hist-row="${escapeHtml(row.key)}">
@@ -192,6 +197,22 @@ const VMHistory = (() => {
         if (typeof VMPlaylist !== 'undefined') VMPlaylist.load?.({ silent: true }).catch(() => {});
       } catch (error) {
         unsee.disabled = false;
+        toast(error.message, 'err');
+      }
+      return;
+    }
+    const restore = event.target.closest('[data-hist-restore]');
+    if (restore) {
+      const row = rowByKey(restore.dataset.histRestore);
+      if (!row?.removal?.eventId) return;
+      restore.disabled = true;
+      try {
+        const result = await api(`/api/playlist/removals/${encodeURIComponent(row.removal.eventId)}/restore`, { method: 'POST', silent: true });
+        toast(result.restored ? `"${row.title}" is back in the playlist` : `"${row.title}" was already in the playlist`, 'ok', 3000);
+        await refresh();
+        if (typeof VMPlaylist !== 'undefined') VMPlaylist.load?.({ silent: true }).catch(() => {});
+      } catch (error) {
+        restore.disabled = false;
         toast(error.message, 'err');
       }
       return;

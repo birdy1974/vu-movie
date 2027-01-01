@@ -41,7 +41,15 @@ import * as enigma2 from '../enigma2/index.js';
 import * as history from './history.js';
 import * as watcharr from '../integrations/watcharr.js';
 
-const MAX_ITEMS = 300;
+/**
+ * A safety bound on the playlist, not a feature: the list lives in the config
+ * file and is rewritten on every change, so a runaway producer (a script that
+ * adds a thousand streams) must not make that file unbounded. It sits far
+ * above any real playlist. It used to be 300, which a long-running box reaches
+ * on its own — the API auto-adds every stream — and the items past 300 were
+ * dropped AND recorded as removals, which also hid those titles from Search.
+ */
+const MAX_ITEMS = 2000;
 
 /**
  * How an item's attached subtitle reaches the receiver.
@@ -334,19 +342,43 @@ async function saveItemsNow(items = [], { streamsById = null, removalReason = 'r
   }
 
   // A season is one line item: its episodes stay together, in episode order.
-  const allStreams = streamsById instanceof Map && streamsById.size >= next.length
-    ? streamsById
-    : new Map((await store.listStreams()).map((stream) => [String(stream.id), stream]));
+  let allStreams = streamsById instanceof Map && streamsById.size >= next.length ? streamsById : null;
+  if (!allStreams) {
+    try {
+      allStreams = new Map((await store.listStreams()).map((stream) => [String(stream.id), stream]));
+    } catch (err) {
+      log.warn('playlist', 'could not read the stream library while saving the playlist — season order may be off for this save', {
+        error: errorText(err),
+      });
+      allStreams = new Map();
+    }
+  }
   const grouped = groupSeasons(next, allStreams);
   next.splice(0, next.length, ...grouped);
 
   const previousIds = new Set(previous.map((item) => item.streamId));
   const nextIds = new Set(next.map((item) => item.streamId));
+  // Only a deliberate omission is a removal. Items dropped by the MAX_ITEMS
+  // safety bound stay in the library untouched: recording them as removed
+  // would hide their titles from Search as well.
+  const overflow = items.filter((raw) => {
+    const item = normaliseItem(raw);
+    return item && !nextIds.has(item.streamId);
+  }).map((raw) => normaliseItem(raw).streamId);
+  if (overflow.length) {
+    log.warn('playlist', `the playlist hit its ${MAX_ITEMS}-item safety bound — ${overflow.length} item(s) were left out of it (their streams are untouched)`, {
+      overflow: overflow.slice(0, 10),
+    });
+  }
+  const overflowIds = new Set(overflow);
   const newlyAdded = next.filter((item) => !previousIds.has(item.streamId));
   const removedIds = (Array.isArray(getConfig().playlist?.removedStreamIds) ? getConfig().playlist.removedStreamIds : [])
     .map((id) => text(id).trim()).filter(Boolean);
   const removed = new Set(removedIds);
-  for (const item of previous) if (!nextIds.has(item.streamId)) removed.add(item.streamId);
+  for (const item of previous) {
+    if (nextIds.has(item.streamId) || overflowIds.has(item.streamId)) continue;
+    removed.add(item.streamId);
+  }
   for (const id of nextIds) removed.delete(id); // an explicit add makes it eligible again
 
   const additions = [];
@@ -368,7 +400,7 @@ async function saveItemsNow(items = [], { streamsById = null, removalReason = 'r
   // the user forgets them (see playlist/history.js).
   const removals = [];
   for (const item of previous) {
-    if (nextIds.has(item.streamId)) continue;
+    if (nextIds.has(item.streamId) || overflowIds.has(item.streamId)) continue;
     const supplied = streamsById instanceof Map ? streamsById.get(item.streamId) : null;
     const stream = supplied || await store.getStream(item.streamId);
     const event = removalEventFor(item, { stream, additions: additionHistory, reason: stream ? removalReason : 'stream-deleted' });
@@ -437,18 +469,43 @@ export async function additionHistory() {
  * Read the playlist, adding streams that appeared since the last read and
  * dropping items whose stream is gone. Only writes when something changed, so a
  * GET does not rewrite the config file on every poll.
+ *
+ * "Gone" is a conclusion, not an assumption: a stream missing from the listing
+ * is looked up by id before its item is dropped, and only a positive "no
+ * record" answer removes it. Without that check a single bad or partial read
+ * emptied the playlist: every item was dropped as "the stream no longer
+ * exists", written into `removedStreamIds` and the removal history, and the
+ * titles were then hidden from Search as already removed. (The listing itself
+ * used to be a 200-row page too — see `store.listStreams`.)
  */
 export async function sync({ persist = true } = {}) {
-  const streams = await store.listStreams();
-  const available = new Map(streams.map((stream) => [String(stream.id), stream]));
   const current = rawItems();
+  let streams;
+  try {
+    streams = await store.listStreams();
+  } catch (err) {
+    // The library could not be read (Postgres unreachable, query failed).
+    // That is no reason to rewrite the playlist from an answer we do not have.
+    log.warn('playlist', 'the stream library could not be read — keeping the playlist as it is', {
+      items: current.length, error: errorText(err),
+    });
+    return current;
+  }
+  const available = new Map(streams.map((stream) => [String(stream.id), stream]));
   const manuallyRemoved = new Set((Array.isArray(getConfig().playlist?.removedStreamIds)
     ? getConfig().playlist.removedStreamIds : []).map((id) => text(id).trim()).filter(Boolean));
+  const missing = current.filter((item) => !available.has(item.streamId)).map((item) => item.streamId);
+  // Confirm a missing stream by id: only a positive "no record" drops an item.
+  const confirmedGone = new Set();
+  if (missing.length) {
+    const answers = await store.existingStreamIds(missing);
+    for (const [id, exists] of answers) if (exists === false) confirmedGone.add(id);
+  }
   const items = [];
   const seen = new Set();
   const dropped = [];
   for (const item of current) {
-    if (!available.has(item.streamId)) { dropped.push(item.streamId); continue; }
+    if (confirmedGone.has(item.streamId)) { dropped.push(item.streamId); continue; }
     if (seen.has(item.streamId)) continue;
     seen.add(item.streamId);
     items.push(item);
@@ -557,7 +614,18 @@ export async function entries({ baseUrl = '' } = {}) {
   const items = await sync();
   const resolved = [];
   for (const item of items) {
-    const stream = await store.getStream(item.streamId);
+    // A lookup that fails is not a title that is gone: skipping the row here
+    // would make the whole Playlist tab look empty (and let a later save drop
+    // the item) because the database blinked. Say so in the log instead.
+    let stream = null;
+    try {
+      stream = await store.getStream(item.streamId);
+    } catch (err) {
+      log.warn('playlist', `could not read the stream of playlist item ${item.streamId} — leaving the item in place`, {
+        error: errorText(err),
+      });
+      continue;
+    }
     if (!stream) continue;
     const session = relay.getSession(stream.id);
     resolved.push({

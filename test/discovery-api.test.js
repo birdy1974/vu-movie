@@ -125,6 +125,41 @@ test('discover rails leave out titles that are in the playlist or were removed f
   assert.equal((await (await nativeFetch(`${base}/api/playlist/removals`)).json()).hidden, 0);
   assert.equal((await nativeFetch(`${base}/api/playlist/removals/nope/forget`, { method: 'POST' })).status, 404);
 
+  // "Put back": a removed title whose stream still exists returns to the
+  // playlist in one click (the recovery path for wrongly removed titles).
+  await store.createStream({
+    id: 'api-restore-stream', title: 'Back In The Playlist', year: 2022, kind: 'movie',
+    candidate: { url: 'https://cdn.example/restore.m3u8', kind: 'hls' },
+  });
+  await nativeFetch(`${base}/api/playlist`);
+  await nativeFetch(`${base}/api/playlist/items/api-restore-stream`, { method: 'DELETE' });
+  const restoreEvent = (await (await nativeFetch(`${base}/api/playlist/removals`)).json())
+    .removals.find((entry) => entry.streamId === 'api-restore-stream');
+  assert.ok(restoreEvent, 'the removal is recorded');
+  const restore = await nativeFetch(`${base}/api/playlist/removals/${restoreEvent.eventId}/restore`, { method: 'POST' });
+  assert.equal(restore.status, 200);
+  const restored = await restore.json();
+  assert.equal(restored.restored, true);
+  assert.equal(restored.streamId, 'api-restore-stream');
+  assert.ok(restored.items.some((item) => item.streamId === 'api-restore-stream'), 'the title is back in the playlist');
+  const restoredItems = await (await nativeFetch(`${base}/api/playlist`)).json();
+  assert.ok(restoredItems.items.some((item) => item.streamId === 'api-restore-stream'));
+  // The history record stays, and the title is no longer hidden from search.
+  assert.equal((await nativeFetch(`${base}/api/playlist/removals/nope/restore`, { method: 'POST' })).status, 404);
+  // A removal whose stream is gone cannot be restored — it needs a re-resolve.
+  const gone = await store.createStream({
+    id: 'api-gone-stream', title: 'Stream Deleted', year: 2020, kind: 'movie',
+    candidate: { url: 'https://cdn.example/gone2.m3u8', kind: 'hls' },
+  });
+  await nativeFetch(`${base}/api/playlist`);
+  await nativeFetch(`${base}/api/playlist/items/api-gone-stream`, { method: 'DELETE' });
+  await store.removeStream(gone.id);
+  const goneEvent = (await (await nativeFetch(`${base}/api/playlist/removals`)).json())
+    .removals.find((entry) => entry.streamId === 'api-gone-stream');
+  const goneRestore = await nativeFetch(`${base}/api/playlist/removals/${goneEvent.eventId}/restore`, { method: 'POST' });
+  assert.equal(goneRestore.status, 404);
+  assert.match((await goneRestore.json()).error, /no longer exists/);
+
   const plays = await (await nativeFetch(`${base}/api/playlist/plays`)).json();
   assert.equal(plays.ok, true);
   assert.equal(plays.count, 0);
@@ -155,12 +190,14 @@ test('the History tab endpoint merges playlist, removals and plays into one row 
   assert.equal(byTitle['Gone From The List'].removal.forgotten, true, 'forgotten in the previous test');
   assert.equal(byTitle['Gone From The List'].watch.percent, 10);
   assert.equal(byTitle['Only Previewed'].state, 'gone');
+  assert.equal(byTitle['Back In The Playlist'].state, 'in-playlist', 'restored in the previous test');
   assert.equal(byTitle['Only Previewed'].watch.percent, null);
-  assert.deepEqual(viewing.counts, { titles: 3, seen: 1, played: 2, removed: 1, hidden: 0, watcharr: 0 });
+  // Stream Deleted (the removal whose stream is gone) stays listed as removed and hidden.
+  assert.deepEqual(viewing.counts, { titles: 5, seen: 1, played: 2, removed: 2, hidden: 1, watcharr: 0 });
 
   // "Not seen" by title covers a title whose stream is gone.
   const dropped = await (await nativeFetch(`${base}/api/playlist/plays/preview-only?title=Only%20Previewed&year=2020`, { method: 'DELETE' })).json();
   assert.equal(dropped.dropped, 1);
   const after = await (await nativeFetch(`${base}/api/playlist/viewing`)).json();
-  assert.equal(after.counts.titles, 2);
+  assert.equal(after.counts.titles, 4);
 });

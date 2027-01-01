@@ -10,7 +10,7 @@
 import crypto from 'node:crypto';
 import { log } from '../core/log.js';
 import { getConfig } from '../core/config.js';
-import { repo } from '../core/db.js';
+import { repo, storeDegraded } from '../core/db.js';
 import {
   normaliseProfile, streamKind, formatResolution, audioTrackFromRendition, allHlsAudioRenditions,
 } from '../core/media.js';
@@ -294,12 +294,41 @@ export async function setUpstreamDuration(streamId, durationSec) {
   });
 }
 
-export async function listStreams() {
-  const rows = await repo.listStreams(200);
-  // Ephemeral preview streams are playable via getStream()/the relay but never
-  // listed: the playlist, the .m3u outputs and the Enigma2 bouquet only ever
-  // see deliberate additions.
-  return rows.filter((r) => r?.payload?.meta?.ephemeral !== true).map((r) => ({
+/** One page of the raw stream rows, for callers that page through everything. */
+const LIST_PAGE = 500;
+
+/**
+ * Every saved (non-preview) stream, newest first — the whole library, not a
+ * slice of it.
+ *
+ * It used to be `repo.listStreams(200)` flattened to one list, and that cap
+ * was the reason a long-running box lost playlist entries: `playlist.sync()`
+ * treats a stream missing from this list as deleted. With more than 200 rows
+ * in the stream table (preview streams included: every one of them used to
+ * consume a slot) the 200 oldest — the movies, added first — vanished from
+ * the playlist as "the stream no longer exists", were written into
+ * `removedStreamIds` and the removal history, and were then hidden from
+ * Search as already-removed. Series survived longer only because episodes are
+ * created later and so sat inside the window.
+ *
+ * Preview streams are playable via getStream()/the relay but never listed:
+ * the playlist, the .m3u outputs and the Enigma2 bouquet only ever see
+ * deliberate additions.
+ *
+ * @param {{limit?: number}} [opts] stop after this many listed streams (the
+ *   API panels ask for a slice; the playlist asks for all of them)
+ */
+export async function listStreams({ limit = 0 } = {}) {
+  const rows = [];
+  for (let offset = 0; ; offset += LIST_PAGE) {
+    const page = await repo.listStreams(LIST_PAGE, offset);
+    if (!Array.isArray(page) || !page.length) break;
+    rows.push(...page);
+    if (page.length < LIST_PAGE) break;
+    if (limit > 0 && rows.filter((r) => r?.payload?.meta?.ephemeral !== true).length >= limit) break;
+  }
+  const listed = rows.filter((r) => r?.payload?.meta?.ephemeral !== true);
+  return (limit > 0 ? listed.slice(0, limit) : listed).map((r) => ({
     id: r.id,
     token: r.token,
     title: r.title,
@@ -324,6 +353,37 @@ export async function listStreams() {
     transcode: r.profile?.transcode ?? null,
     container: r.profile?.container || getConfig().transcode.container,
   }));
+}
+
+/**
+ * Do these ids still exist? Answers a Map of `id → true|false`, where `false`
+ * means the store positively has no record of it and `true` that it answered
+ * with one. An id whose lookup FAILED is left out of the map entirely.
+ *
+ * `listStreams()` is a query; a database that is down, or an id that simply
+ * fell outside a page, is not evidence that the stream was deleted. Callers
+ * that remove data (playlist.sync) therefore drop only what this says is
+ * positively absent — a transient failure removes nothing.
+ */
+export async function existingStreamIds(ids = []) {
+  const answers = new Map();
+  // A store that cannot see the library answers nothing at all — an empty
+  // in-memory map is not evidence that the records are gone.
+  if (storeDegraded()) {
+    log.warn('streams', 'the stream store is degraded (database unreachable) — refusing to say any stream is gone', { ids: ids.length });
+    return answers;
+  }
+  for (const id of ids) {
+    const key = String(id || '');
+    if (!key) continue;
+    try {
+      const rec = await repo.getStream(key);
+      answers.set(key, Boolean(rec?.id));
+    } catch (err) {
+      log.warn('streams', `could not check whether stream ${key} still exists — leaving it alone`, { error: String(err?.message || err) });
+    }
+  }
+  return answers;
 }
 
 export async function removeStream(id) {
@@ -536,4 +596,4 @@ export function slugify(text) {
     .slice(0, 70) || 'stream';
 }
 
-export default { createStream, candidateFromStream, getStream, listStreams, removeStream, sweepEphemeralStreams, urlsFor, slugify, tokenExpiresAt, setUpstreamDuration, resolutionFor, audioLabelFor, audioTracksFor, EPHEMERAL_TTL_MINUTES };
+export default { createStream, candidateFromStream, getStream, listStreams, existingStreamIds, removeStream, sweepEphemeralStreams, urlsFor, slugify, tokenExpiresAt, setUpstreamDuration, resolutionFor, audioLabelFor, audioTracksFor, EPHEMERAL_TTL_MINUTES };
